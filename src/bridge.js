@@ -15,7 +15,8 @@ function listen(server, port) {
   });
 }
 
-// handlers: { activity(id), avatar(id, payload) }
+// handlers: { activity(id), avatar(id, payload), escape(id), status(id) }. Every report
+// is answered with status(id), since the extension can't be reached any other way.
 async function startBridge(dataDir, handlers) {
   const file = path.join(dataDir, 'bridge.json');
   let saved = {};
@@ -32,7 +33,7 @@ async function startBridge(dataDir, handlers) {
       if (!res.headersSent) res.writeHead(408).end();
       req.destroy();
     });
-    const m = (req.url || '').match(/^\/(activity|avatar)\/([^/?]+)$/);
+    const m = (req.url || '').match(/^\/(activity|avatar|escape|status)\/([^/?]+)$/);
     const ok = req.method === 'POST' && m && validToken(req.headers['x-bot-bubble']);
     if (!ok) { res.writeHead(404).end(); return; }
     let botId;
@@ -58,11 +59,11 @@ async function startBridge(dataDir, handlers) {
     });
     req.on('end', () => {
       if (tooBig) return;
-      res.writeHead(204).end();
       try {
         const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        handlers[m[1]]?.(botId, payload);
+        if (m[1] !== 'status') handlers[m[1]]?.(botId, payload);
       } catch (e) { console.error(`bridge: ${e.message}`); }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(handlers.status?.(botId) || {}));
     });
   });
 

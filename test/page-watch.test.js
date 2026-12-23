@@ -12,7 +12,8 @@ function createDom() {
   class FakeNode {
     constructor(nodeType, tagName = '') {
       this.nodeType = nodeType;
-      this.tagName = tagName.toUpperCase();
+      // Browsers report HTML tags in capitals and SVG ones as written.
+      this.tagName = tagName === 'svg' ? tagName : tagName.toUpperCase();
       this.parentElement = null;
       this.children = [];
       this.attrs = new Map();
@@ -68,9 +69,9 @@ function createDom() {
       const checks = sel.split(',').map((s) => s.trim());
       for (let n = this; n; n = n.parentElement) {
         for (const c of checks) {
-          if (c === '[role="img"]' && n.getAttribute('role') === 'img') return n;
-          if (c === 'textarea' && n.tagName === 'TEXTAREA') return n;
-          if (c === 'input' && n.tagName === 'INPUT') return n;
+          const role = c.match(/^\[role="(\w+)"\]$/);
+          if (role && n.getAttribute('role') === role[1]) return n;
+          if (/^[a-z]\w*$/.test(c) && n.tagName === c.toUpperCase()) return n;
           if (c.startsWith('[contenteditable') && n.isContentEditable) return n;
         }
       }
@@ -135,7 +136,22 @@ function createDom() {
     createElement: (tag) => {
       const c = el(tag);
       if (tag === 'canvas') {
-        c.getContext = () => ({ clearRect() {}, drawImage() {} });
+        // Copies whatever `paint(x, y)` says the source canvas has drawn there.
+        let shown = null;
+        c.getContext = () => ({
+          canvas: c,
+          clearRect() { shown = null; },
+          drawImage(src, sx, sy, sw, sh) { shown = { src, sx, sy, sw, sh }; },
+          getImageData: (_x, _y, w, h) => {
+            const data = new Uint8ClampedArray(w * h * 4);
+            for (let i = 0; i < w * h; i++) {
+              const { src, sx, sy, sw, sh } = shown;
+              if ((src.paint || (() => true))(sx + ((i % w) / w) * sw, sy + (Math.floor(i / w) / h) * sh)) data[i * 4 + 3] = 255;
+            }
+            return { data };
+          },
+        });
+        c.crop = () => shown;
         c.toDataURL = (mime) => `data:${mime || 'image/png'};base64,AAAA`;
       }
       return c;
@@ -160,6 +176,7 @@ function createDom() {
     dispatch(ev, eventObj = { type: ev }) {
       for (const fn of winListeners.get(ev) || []) fn(eventObj);
     },
+    dispatchEvent(e) { window.dispatch(e.type, e); },
   };
 
   class MutationObserver {
@@ -433,6 +450,108 @@ test('live canvas face pauses polling when wantFrames is false and streams only 
     const snapshot = frames.length;
     await sleep(120);
     assert.equal(frames.length, snapshot);
+  } finally {
+    ctrl.destroy();
+    restore();
+  }
+});
+
+const activity = (events) => events.filter((e) => e.t === 'activity').length;
+
+test('text inside an SVG is not conversation', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const events = [];
+  const svg = dom.el('svg');
+  dom.document.body.append(svg);
+  const ctrl = botBubbleWatch((t, p) => events.push({ t, p }), FAST);
+  try {
+    await sleep(140);
+    svg.append(dom.el('p', {}, 'A chart label redrawn by the page, long enough to look like a reply.'));
+    await sleep(220);
+    assert.equal(activity(events), 0);
+  } finally {
+    ctrl.destroy();
+    restore();
+  }
+});
+
+test('a page that never goes quiet still reports replies, also after waking up', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const events = [];
+  const clock = dom.el('p', {}, '0');
+  const chat = dom.el('main');
+  dom.document.body.append(clock, chat);
+  let n = 0;
+  const ticking = setInterval(() => { clock.textContent = String(++n); }, 15); // well inside settleMs
+  const ctrl = botBubbleWatch((t, p) => events.push({ t, p }), { ...FAST, maxSettleMs: 100, maxRebaselineMs: 150 });
+  try {
+    await sleep(500); // armed by maxWarmupMs
+    chat.append(dom.el('p', {}, 'The first reply, which arrives while a clock on the page keeps ticking.'));
+    await sleep(350);
+    assert.equal(activity(events), 1);
+
+    ctrl.notifyResume();
+    await sleep(300);
+    chat.append(dom.el('p', {}, 'Another reply, long after the computer woke up from its sleep.'));
+    await sleep(350);
+    assert.equal(activity(events), 2);
+  } finally {
+    clearInterval(ticking);
+    ctrl.destroy();
+    restore();
+  }
+});
+
+// Measured on gemini.google.com/agent: a 170px canvas inside h1 > button, the logo drawn
+// on its middle 66px, and the account photo as the page's only round image.
+function geminiPage(dom, paint) {
+  const canvas = dom.el('canvas', { width: 170, height: 170, 'aria-hidden': 'true' });
+  canvas.paint = paint;
+  const button = dom.el('button', { 'aria-label': 'Agent, open activity' });
+  button.append(canvas);
+  const heading = dom.el('h1');
+  heading.append(button);
+  const photo = dom.el('img', { width: 28, height: 28 });
+  photo.src = 'https://lh3.googleusercontent.com/a/photo';
+  const account = dom.el('a', { href: 'https://accounts.google.com/SignOutOptions', 'aria-label': 'Google Account' });
+  account.append(photo);
+  dom.document.body.append(heading, account);
+  global.getComputedStyle = () => ({ borderTopLeftRadius: '9999px', backgroundImage: 'none', backgroundSize: 'auto' });
+  return canvas;
+}
+
+test('a face in the page heading is cropped to what is drawn, and beats the account photo', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const seen = [];
+  geminiPage(dom, (x, y) => x >= 52 && x <= 117 && y >= 52 && y <= 117);
+  const scratch = [];
+  const create = dom.document.createElement;
+  dom.document.createElement = (tag) => { const c = create(tag); if (tag === 'canvas') scratch.push(c); return c; };
+  const ctrl = botBubbleWatch((t, p) => { if (t === 'avatar') seen.push(p); }, FAST);
+  try {
+    await sleep(60);
+    assert.deepEqual(seen.map((p) => p.kind), ['frame']);
+    const { sx, sw } = scratch[0].crop();
+    assert.ok(sw < 100 && sw >= 66, `cropped to ${sw}px of 170`);
+    assert.equal(sx + sw / 2, 85);
+  } finally {
+    ctrl.destroy();
+    restore();
+  }
+});
+
+test('a face that has not drawn yet sends nothing, not a blank picture or the account photo', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const seen = [];
+  geminiPage(dom, () => false);
+  const ctrl = botBubbleWatch((t, p) => { if (t === 'avatar') seen.push(p); }, FAST);
+  try {
+    await sleep(60);
+    assert.deepEqual(seen, []);
   } finally {
     ctrl.destroy();
     restore();

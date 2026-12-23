@@ -141,6 +141,9 @@ function run(agent, { text, attachments = [], sessionId, workDir }) {
   const child = spawn(spec.cmd, spec.args, { cwd: workDir, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '';
   let err = '';
+  // Decoded as a stream, or a character split between two chunks comes out broken.
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { err += d; });
   // EPIPE if the CLI exits without reading its input; the exit below reports it.

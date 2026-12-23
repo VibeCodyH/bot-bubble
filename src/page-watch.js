@@ -8,13 +8,16 @@
 //                             stayed (a streaming or proactive reply).
 //   report('avatar', media)   the bot's own avatar, sent as bytes; re-sent only
 //                             when it changes. Supports round <video>/<img>,
-//                             sprite sheets, and live canvas faces (throttled/paused
-//                             when the dot isn't actively displaying that bot).
+//                             sprite sheets, and live canvas faces (one still, then
+//                             a stream only while the dot is showing that bot).
+//
+// page-world.js runs beside it in the page's own world and makes the hidden page watchable.
 // eslint-disable-next-line no-unused-vars
 function botBubbleWatch(report, options = {}) {
   const GROWTH = options.growth ?? 32;            // chars of new text for a single-push reply
   const STREAM_GROWTH = options.streamGrowth ?? 20; // lower threshold when text visibly streamed
   const SETTLE = options.settleMs ?? 1500;        // ms of quiet before measuring
+  const MAX_SETTLE = options.maxSettleMs ?? 15000; // measure anyway on a page that never goes quiet
   const CONFIRM = options.confirmMs ?? 4000;      // new text must stay present this long
   const MIN_WARMUP = options.minWarmupMs ?? 6000; // minimum ms after load before arming
   const WARMUP_QUIET = options.warmupQuietMs ?? 3500; // ms of DOM quiet before arming
@@ -26,6 +29,8 @@ function botBubbleWatch(report, options = {}) {
   const MAX_AVATAR = 4 * 1024 * 1024;
   const FACE_SIZE = 112; // 2x retina for the 56px dot
   const FACE_INTERVAL = options.faceIntervalMs ?? 125;
+  const FACE_FILLS = 0.75; // a face reaching this far out already fills its canvas
+  const MAX_REBASELINE = options.maxRebaselineMs ?? 20000; // busy pages must still arm again
 
   const SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'VIDEO', 'AUDIO', 'IFRAME',
@@ -44,7 +49,7 @@ function botBubbleWatch(report, options = {}) {
 
   const hasHostVisibility = Boolean(options.hostVisibility);
   let hostVisible = false;
-  let wantFrames = options.wantFrames ?? !hasHostVisibility;
+  let wantFrames = Boolean(options.wantFrames); // the app asks for them while the dot shows this bot
   let sentInitialFace = false;
 
   let warm = false;
@@ -52,9 +57,11 @@ function botBubbleWatch(report, options = {}) {
   let lastMutAt = 0;
   let lastRoute = `${location.pathname}${location.search}`;
   let rebaselineUntil = 0;
+  let rebaselineSince = 0;
   let lastUserActionAt = 0;
 
   let settleTimer = null;
+  let settleSince = 0;
   let confirmTimer = null;
   let warmupTimer = null;
   let rebaselineTimer = null;
@@ -82,8 +89,8 @@ function botBubbleWatch(report, options = {}) {
   let trackedAvatarEl = null;
   let trackedKind = '';
   let faceCanvas = null;
-  let faceScratch = null;
   let faceCtx = null;
+  let faceReach = 0; // how far from the canvas center the face is drawn, 0 to 1
   let lastFaceUrl = '';
   let sawFace = false; // a page with a face never falls back to its round images
 
@@ -91,7 +98,7 @@ function botBubbleWatch(report, options = {}) {
 
   function isSkippedElement(el) {
     if (!el || el.nodeType !== 1) return false;
-    if (SKIP_TAGS.has(el.tagName)) return true;
+    if (SKIP_TAGS.has(el.tagName.toUpperCase())) return true; // SVG elements report a lowercase name
     if (el.hidden || el.isContentEditable) return true;
     if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
     const role = el.getAttribute && el.getAttribute('role');
@@ -191,19 +198,24 @@ function botBubbleWatch(report, options = {}) {
     burstHadVisible = false;
   }
 
-  function enterRebaseline(ms) {
-    const until = Date.now() + ms;
+  // stillChanging: the page changed during a re-baseline, which asks for a little longer.
+  // That's capped, or a page that never goes quiet would never report a reply again.
+  function enterRebaseline(ms, stillChanging = false) {
+    const now = Date.now();
+    if (!stillChanging) rebaselineSince = now;
+    const until = stillChanging ? Math.min(now + ms, rebaselineSince + MAX_REBASELINE) : now + ms;
     if (until > rebaselineUntil) rebaselineUntil = until;
     cancelPending();
     clearTimeout(settleTimer);
     settleTimer = null;
+    settleSince = 0;
     resetBurst();
     clearTimeout(rebaselineTimer);
     rebaselineTimer = setTimeout(() => {
       rebaselineTimer = null;
       if (Date.now() < rebaselineUntil) return;
       takeBaseline();
-    }, Math.max(50, rebaselineUntil - Date.now()));
+    }, Math.max(50, rebaselineUntil - now));
   }
 
   function isUiNoise(chunks) {
@@ -266,6 +278,7 @@ function botBubbleWatch(report, options = {}) {
 
   function measure() {
     settleTimer = null;
+    settleSince = 0;
     if (!warm) return;
     if (checkRoute()) return;
 
@@ -362,7 +375,7 @@ function botBubbleWatch(report, options = {}) {
       return;
     }
     if (now < rebaselineUntil) {
-      enterRebaseline(Math.min(1500, rebaselineUntil - now + 500));
+      enterRebaseline(Math.min(1500, rebaselineUntil - now + 500), true);
       return;
     }
     if (isViewing() || now - lastUserActionAt < USER_GRACE) {
@@ -375,8 +388,9 @@ function botBubbleWatch(report, options = {}) {
         lastBurstTickAt = now;
       }
     }
+    settleSince ||= now;
     clearTimeout(settleTimer);
-    settleTimer = setTimeout(measure, SETTLE);
+    settleTimer = setTimeout(measure, Math.max(0, Math.min(SETTLE, settleSince + MAX_SETTLE - now)));
   }
 
   function captureComposer(el) {
@@ -406,8 +420,15 @@ function botBubbleWatch(report, options = {}) {
     return false;
   }
 
+  // Your own profile photo is often the only round image on a page.
+  function isAccountPhoto(el) {
+    const c = el.closest('a, button, [role="button"]');
+    return Boolean(c) && /account|(?:sign|log).?out/i.test(`${c.getAttribute('href') || ''} ${c.getAttribute('aria-label') || ''}`);
+  }
+
   function findAvatar() {
     const found = [...document.querySelectorAll('video, img')].filter((el) => {
+      if (isAccountPhoto(el)) return false;
       const r = el.getBoundingClientRect();
       return r.width >= 28 && r.width <= 128 && Math.abs(r.width - r.height) <= 4 && (el.currentSrc || el.src) && circular(el);
     });
@@ -482,33 +503,59 @@ function botBubbleWatch(report, options = {}) {
     return true;
   }
 
+  // A face drawn in script: an avatar-sized canvas marked as an image, or else one
+  // that sits in the page's main heading, outside the conversation. That kind can be
+  // larger, since it's often mostly empty margin for a glow.
   function findFace() {
+    let other = null;
     for (const c of document.querySelectorAll('canvas')) {
       const r = c.getBoundingClientRect();
-      if (r.width < 28 || r.width > 128 || Math.abs(r.width - r.height) > 4) continue;
-      if (c.closest('[role="img"]')) return c;
+      if (r.width < 28 || r.width > 200 || Math.abs(r.width - r.height) > 4) continue;
+      if (r.width <= 128 && c.closest('[role="img"]')) return c;
+      if (c.closest('h1') && !c.closest('[role="log"], article')) other ||= c;
     }
-    return null;
+    return other;
   }
 
+  // The farthest anything is drawn from the canvas center, 0 to 1. 0 means it's blank.
+  function reachOf(ctx) {
+    const { data } = ctx.getImageData(0, 0, FACE_SIZE, FACE_SIZE);
+    const mid = (FACE_SIZE - 1) / 2;
+    let reach = 0;
+    for (let y = 0; y < FACE_SIZE; y += 2) {
+      for (let x = 0; x < FACE_SIZE; x += 2) {
+        if (data[(y * FACE_SIZE + x) * 4 + 3] > 16) reach = Math.max(reach, Math.abs(x - mid) / mid, Math.abs(y - mid) / mid);
+      }
+    }
+    return reach;
+  }
+
+  // One still of the face as a data URL, or '' if nothing is drawn yet.
   function encodeFace(canvas) {
+    if (!canvas.width || !canvas.height) return '';
     try {
-      if (!faceScratch) {
-        faceScratch = document.createElement('canvas');
-        faceScratch.width = FACE_SIZE;
-        faceScratch.height = FACE_SIZE;
-        faceCtx = faceScratch.getContext('2d');
+      if (!faceCtx) {
+        const scratch = Object.assign(document.createElement('canvas'), { width: FACE_SIZE, height: FACE_SIZE });
+        faceCtx = scratch.getContext('2d', { willReadFrequently: true });
       }
-      if (faceCtx && canvas.width > 0 && canvas.height > 0) {
+      const draw = (part) => {
+        const w = canvas.width * part;
+        const h = canvas.height * part;
         faceCtx.clearRect(0, 0, FACE_SIZE, FACE_SIZE);
-        faceCtx.drawImage(canvas, 0, 0, FACE_SIZE, FACE_SIZE);
-        const webp = faceScratch.toDataURL('image/webp', 0.85);
-        if (webp.startsWith('data:image/webp;base64,')) return webp;
-        return faceScratch.toDataURL('image/png');
-      }
-      return canvas.toDataURL('image/png');
+        faceCtx.drawImage(canvas, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h, 0, 0, FACE_SIZE, FACE_SIZE);
+      };
+      draw(1);
+      const reach = reachOf(faceCtx);
+      if (!reach) return '';
+      // Crop the empty margin so the face fills the dot. The crop eases back in after a
+      // wide pose, in steps, so it doesn't pump along with every frame.
+      faceReach = Math.max(reach, faceReach * 0.995);
+      const part = faceReach < FACE_FILLS ? Math.ceil(faceReach * 1.12 * 20) / 20 : 1;
+      if (part < 1) draw(part);
+      const webp = faceCtx.canvas.toDataURL('image/webp', 0.85);
+      return webp.startsWith('data:image/webp;base64,') ? webp : faceCtx.canvas.toDataURL('image/png');
     } catch {
-      return '';
+      return ''; // a canvas the page isn't allowed to read back
     }
   }
 
@@ -528,46 +575,49 @@ function botBubbleWatch(report, options = {}) {
     return true;
   }
 
-  function shouldCaptureFrames() {
-    if (!wantFrames) return false;
-    if (!hasHostVisibility && isViewing()) return false;
-    return true;
+  // page-world.js keeps a hidden page's animation running fast enough while we copy it.
+  let pumping = false;
+  function pumpFrames(on) {
+    if (on === pumping) return;
+    pumping = on;
+    window.dispatchEvent(new Event(on ? 'bot-bubble:frames-on' : 'bot-bubble:frames-off'));
   }
 
   function syncFaceLoop() {
-    if (!faceCanvas || !faceCanvas.isConnected) {
+    if (faceCanvas && !faceCanvas.isConnected) faceCanvas = null;
+    const run = Boolean(faceCanvas) && wantFrames;
+    pumpFrames(run);
+    if (!run) {
       stopFaceLoop();
-      faceCanvas = null;
-      return;
-    }
-    if (!shouldCaptureFrames()) {
-      stopFaceLoop();
-      if (!sentInitialFace) sampleFaceOnce(faceCanvas);
+      if (faceCanvas && !sentInitialFace) sampleFaceOnce(faceCanvas);
       return;
     }
     if (faceTimer) return;
     sampleFaceOnce(faceCanvas);
     faceTimer = setInterval(() => {
-      if (!faceCanvas || !faceCanvas.isConnected) {
-        stopFaceLoop();
-        faceCanvas = null;
-        return;
-      }
-      if (!shouldCaptureFrames()) {
-        stopFaceLoop();
-        return;
-      }
-      sampleFaceOnce(faceCanvas);
+      if (faceCanvas?.isConnected) sampleFaceOnce(faceCanvas);
+      else syncFaceLoop();
     }, FACE_INTERVAL);
   }
 
   async function scanAvatar() {
-    // Fast O(1) path: if we already found the avatar and it's still attached
-    // and unchanged, avoid querying the DOM or forcing layout.
-    if (faceCanvas && faceCanvas.isConnected) {
+    // Skip the full search while the avatar we found is still attached and unchanged.
+    if (faceCanvas?.isConnected) {
       syncFaceLoop();
+      if (sentInitialFace) scheduleAvatarScan(15000);
       return;
     }
+    // Looked for every time: a face often shows up after the page's round images.
+    const face = findFace();
+    if (face) {
+      sawFace = true;
+      faceCanvas = face;
+      faceReach = 0;
+      syncFaceLoop();
+      if (sentInitialFace) scheduleAvatarScan(15000); // until then it hasn't drawn anything yet
+      return;
+    }
+    if (sawFace) return;
     if (trackedAvatarEl && trackedAvatarEl.isConnected) {
       if (trackedKind === 'media') {
         const cur = trackedAvatarEl.currentSrc || trackedAvatarEl.src;
@@ -576,16 +626,6 @@ function botBubbleWatch(report, options = {}) {
         return;
       }
     }
-
-    const face = findFace();
-    if (face) {
-      sawFace = true;
-      faceCanvas = face;
-      syncFaceLoop();
-      scheduleAvatarScan(15000);
-      return;
-    }
-    if (sawFace) return;
 
     const el = findAvatar();
     const src = el && (el.currentSrc || el.src);
@@ -644,7 +684,8 @@ function botBubbleWatch(report, options = {}) {
     clearTimeout(warmupTimer);
     clearTimeout(rebaselineTimer);
     clearInterval(avatarTimer);
-    clearInterval(faceTimer);
+    stopFaceLoop();
+    pumpFrames(false);
     clearInterval(heartbeatTimer);
     for (const ev of ['pointerdown', 'keydown', 'input', 'paste', 'wheel', 'submit']) {
       document.removeEventListener(ev, noteUserAction, true);
@@ -654,11 +695,13 @@ function botBubbleWatch(report, options = {}) {
     window.removeEventListener('focus', onVisibilityFlip);
     window.removeEventListener('blur', onVisibilityFlip);
     window.removeEventListener('bot-bubble:wide-restore', onWideRestore);
+    window.removeEventListener('bot-bubble:notify', onNotify);
     document.removeEventListener('visibilitychange', onVisibilityFlip);
   }
 
   const onRouteEvent = () => { checkRoute(); };
   const onWideRestore = () => { if (warm) enterRebaseline(2000); };
+  const onNotify = () => report('activity');
   const onVisibilityFlip = () => {
     if (!hasHostVisibility) {
       if (warm) {
@@ -666,7 +709,6 @@ function botBubbleWatch(report, options = {}) {
         resetBurst();
         takeBaseline();
       }
-      if (faceCanvas) syncFaceLoop();
     }
   };
 
@@ -685,6 +727,7 @@ function botBubbleWatch(report, options = {}) {
     window.addEventListener('focus', onVisibilityFlip);
     window.addEventListener('blur', onVisibilityFlip);
     window.addEventListener('bot-bubble:wide-restore', onWideRestore);
+    window.addEventListener('bot-bubble:notify', onNotify);
     document.addEventListener('visibilitychange', onVisibilityFlip);
 
     // Wall-clock jump detector: catches system sleep/suspend even in real-browser mode.
@@ -703,7 +746,7 @@ function botBubbleWatch(report, options = {}) {
   if (options.startNow || document.readyState === 'complete') start();
   else window.addEventListener('load', start, { once: true });
 
-  return { setVisible, setWantFrames, notifyResume, destroy };
+  return { setVisible, setWantFrames, notifyResume, destroy, hasFace: () => sawFace };
 }
 
 if (typeof module !== 'undefined' && module.exports) {

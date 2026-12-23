@@ -6,11 +6,13 @@ module.exports = [
   // Its Bot pages stay blank when they load narrower than 768px.
   { group: 'Bots', label: 'Grok Bot', type: 'web', url: 'https://grok.com/bot', loadWidth: 768, note: 'xAI · on grok.com' },
   { group: 'Bots', label: 'Claude Duet', type: 'web', url: 'https://claude.ai/duet', note: 'Anthropic · early access' },
+  // Google refuses to sign in inside an embedded browser, so Gemini needs a real one.
+  { group: 'Bots', label: 'Gemini Agent', type: 'web', url: 'https://gemini.google.com/agent', browser: true, note: 'Google · US, Canada, Australia, South Korea' },
   { group: 'Bots', label: 'Grok Bot (desktop app)', type: 'app', command: ['grok-bot'], avatar: ['/opt/Grok Bot/resources/icon.png'], note: 'xAI · the desktop app, parked in the bubble' },
   { group: 'Chat', label: 'ChatGPT', type: 'web', url: 'https://chatgpt.com', note: 'OpenAI' },
   { group: 'Chat', label: 'Claude', type: 'web', url: 'https://claude.ai', note: 'Anthropic' },
   { group: 'Chat', label: 'Grok', type: 'web', url: 'https://grok.com', note: 'xAI' },
-  { group: 'Chat', label: 'Gemini', type: 'web', url: 'https://gemini.google.com', note: 'Google' },
+  { group: 'Chat', label: 'Gemini', type: 'web', url: 'https://gemini.google.com', browser: true, note: 'Google' },
   { group: 'Chat', label: 'Meta AI', type: 'web', url: 'https://www.meta.ai', note: 'Meta' },
   { group: 'Chat', label: 'Perplexity', type: 'web', url: 'https://www.perplexity.ai', note: 'Perplexity' },
   { group: 'Agent CLIs', label: 'Claude Code', type: 'cli', agent: 'claude', note: 'runs `claude` on your Claude login' },

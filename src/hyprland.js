@@ -20,6 +20,7 @@ function request(cmd) {
     };
     const s = net.connect(sock, () => s.write(cmd));
     let buf = '';
+    s.setEncoding('utf8'); // window titles can split mid-character between chunks
     const timer = setTimeout(() => {
       s.destroy();
       finish(reject, new Error(`hyprland IPC timed out (${cmd.slice(0, 40)})`));
@@ -33,6 +34,13 @@ function request(cmd) {
 
 async function json(cmd) {
   return JSON.parse(await request(`j/${cmd}`));
+}
+
+// A monitor's rectangle in layout pixels. Hyprland reports the panel's own mode, so a
+// monitor turned on its side (odd transforms) has its width and height swapped.
+function logicalRect(m) {
+  const [w, h] = m.transform % 2 ? [m.height, m.width] : [m.width, m.height];
+  return { x: m.x, y: m.y, width: w / m.scale, height: h / m.scale, focused: m.focused };
 }
 
 const lua = (v) => (typeof v === 'string' ? JSON.stringify(v) : String(v));
@@ -130,5 +138,6 @@ module.exports = {
     return clients.find((c) => c.pid === pid && c.title === title) || null;
   },
   cursor: () => json('cursorpos'),
-  monitors: () => json('monitors'),
+  monitors: async () => (await json('monitors')).map(logicalRect),
+  logicalRect,
 };

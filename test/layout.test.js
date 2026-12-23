@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { DOT, EXP_W, EXP_H, BIG_W, BIG_H, HEADER, PAD, inside, computeAnchor, computeLayout } = require('../src/layout');
+const { DOT, EXP_W, EXP_H, BIG_W, BIG_H, HEADER, PAD, inside, computeAnchor, computeLayout, monitorUnder } = require('../src/layout');
 
 test('inside checks half-open bounding boxes', () => {
   const b = { x: 100, y: 200, width: 500, height: 400 };
@@ -63,4 +63,16 @@ test('computeLayout external compact stops window at pill and exports browser bo
   assert.equal(l.browser.height, EXP_H - DOT - HEADER - PAD);
   assert.equal(l.browser.right, false);
   assert.equal(l.browser.bottom, false);
+});
+
+test('a dot dropped partly over an edge stays put; only one nobody can see is lost', () => {
+  const left = { x: 0, y: 0, width: 1920, height: 1080 };
+  const right = { x: 1920, y: 0, width: 1920, height: 1080 };
+  assert.equal(monitorUnder({ x: 1800, y: 500 }, [left, right]), left);
+  assert.equal(monitorUnder({ x: 2000, y: 500 }, [left, right]), right);
+  assert.equal(monitorUnder({ x: 500, y: 1050 }, [left, right]), left, 'center below the bottom edge');
+  assert.equal(monitorUnder({ x: 2000, y: 500 }, [left]), undefined, 'its monitor was unplugged');
+  // macOS and Windows: the usable area stops at the dock or taskbar, the screen does not.
+  const docked = { x: 0, y: 0, width: 1920, height: 990, screen: left };
+  assert.equal(monitorUnder({ x: 500, y: 1000 }, [docked]), docked, 'dropped on the dock');
 });

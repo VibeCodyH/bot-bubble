@@ -12,6 +12,15 @@ const PAD = 8;
 
 const inside = (pt, b) => pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height;
 
+// The monitor a dot at pos is on, or undefined when no part of it is on any. The center
+// decides; a dot dropped half over an edge, or on a dock or taskbar, still counts.
+// A monitor is its usable area, plus `screen`, the whole of it, where the two differ.
+function monitorUnder(pos, monitors) {
+  const touches = (b) => pos.x < b.x + b.width && pos.x + DOT > b.x && pos.y < b.y + b.height && pos.y + DOT > b.y;
+  return monitors.find((b) => inside({ x: pos.x + DOT / 2, y: pos.y + DOT / 2 }, b))
+    || monitors.find((b) => touches(b.screen || b));
+}
+
 function computeAnchor(pos, monitor) {
   const h = pos.x + DOT / 2 > monitor.x + monitor.width / 2 ? 'right' : 'left';
   const v = pos.y + DOT / 2 > monitor.y + monitor.height / 2 ? 'bottom' : 'top';
@@ -68,6 +77,7 @@ module.exports = {
   HEADER,
   PAD,
   inside,
+  monitorUnder,
   computeAnchor,
   computeLayout,
 };
