@@ -1,7 +1,7 @@
 {
   "name": "bot-bubble",
   "productName": "Bot Bubble",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "description": "A floating dot for your AI bots: Dots, Muse, Grok Bot and agent CLIs, one click away.",
   "main": "src/main.js",
   "desktopName": "bot-bubble.desktop",
@@ -9,12 +9,13 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "start": "electron .",
+    "test": "node --test test/*.test.js",
     "dist": "electron-builder --config electron-builder.config.js --linux",
     "dist:mac": "electron-builder --config electron-builder.config.js --mac",
     "dist:win": "electron-builder --config electron-builder.config.js --win"
   },
   "devDependencies": {
-    "electron": "^44.7.0",
+    "electron": "^44.13.3",
     "electron-builder": "^26.15.3"
   }
 }

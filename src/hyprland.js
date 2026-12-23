@@ -6,20 +6,41 @@ const path = require('path');
 
 const sig = process.env.HYPRLAND_INSTANCE_SIGNATURE;
 const sock = sig && path.join(process.env.XDG_RUNTIME_DIR || '/tmp', 'hypr', sig, '.socket.sock');
+const REQUEST_TIMEOUT_MS = 5000;
 let available = Boolean(sock);
 
 function request(cmd) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
     const s = net.connect(sock, () => s.write(cmd));
     let buf = '';
+    s.setEncoding('utf8'); // window titles can split mid-character between chunks
+    const timer = setTimeout(() => {
+      s.destroy();
+      finish(reject, new Error(`hyprland IPC timed out (${cmd.slice(0, 40)})`));
+    }, REQUEST_TIMEOUT_MS);
+    timer.unref?.();
     s.on('data', (d) => { buf += d; });
-    s.on('end', () => resolve(buf));
-    s.on('error', reject);
+    s.on('end', () => finish(resolve, buf));
+    s.on('error', (e) => finish(reject, e));
   });
 }
 
 async function json(cmd) {
   return JSON.parse(await request(`j/${cmd}`));
+}
+
+// A monitor's rectangle in layout pixels. Hyprland reports the panel's own mode, so a
+// monitor turned on its side (odd transforms) has its width and height swapped.
+function logicalRect(m) {
+  const [w, h] = m.transform % 2 ? [m.height, m.width] : [m.width, m.height];
+  return { x: m.x, y: m.y, width: w / m.scale, height: h / m.scale, focused: m.focused };
 }
 
 const lua = (v) => (typeof v === 'string' ? JSON.stringify(v) : String(v));
@@ -35,7 +56,10 @@ async function dispatch(fn, args) {
 // and shadow. Keep each rule by name and replay them all when the event socket reports
 // a reload. Replaying is safe: a rule's size/move only apply when a window opens.
 const rules = new Map();
+const monitorListeners = new Set();
 let events = null;
+let reconnectTimer = null;
+let closed = false;
 let retryMs = 1000;
 
 function replayRules() {
@@ -48,7 +72,7 @@ function replayRules() {
 }
 
 function watchReloads() {
-  if (events) return;
+  if (events || closed || !sock) return;
   events = net.connect(path.join(path.dirname(sock), '.socket2.sock'), () => {
     retryMs = 1000;
     // A reload may have happened while nobody was listening (before the first
@@ -62,11 +86,14 @@ function watchReloads() {
     const lines = (buf + d).split('\n');
     buf = lines.pop();
     if (lines.some((l) => l.startsWith('configreloaded>>'))) replayRules();
+    if (lines.some((l) => /^monitoradded(v2)?>>/.test(l))) for (const cb of monitorListeners) cb();
   });
-  events.on('error', (e) => console.error(`hyprland events: ${e.message}`));
+  events.on('error', (e) => { if (!closed) console.error(`hyprland events: ${e.message}`); });
   events.on('close', () => {
     events = null;
-    setTimeout(watchReloads, retryMs).unref();
+    if (closed) return;
+    reconnectTimer = setTimeout(watchReloads, retryMs);
+    reconnectTimer.unref();
     retryMs = Math.min(retryMs * 2, 30000);
   });
 }
@@ -75,6 +102,14 @@ function rule(name, code) {
   rules.set(name, code);
   watchReloads();
   return request(`eval ${code}`);
+}
+
+function close() {
+  closed = true;
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  events?.destroy();
+  events = null;
 }
 
 module.exports = {
@@ -91,11 +126,18 @@ module.exports = {
   json,
   dispatch,
   rule,
+  close,
+  // Called when a monitor (re)connects, e.g. a DisplayPort screen powered back on.
+  onMonitorAdded(cb) {
+    monitorListeners.add(cb);
+    watchReloads();
+  },
   eval: (code) => request(`eval ${code}`),
   async findWindow(pid, title) {
     const clients = await json('clients');
     return clients.find((c) => c.pid === pid && c.title === title) || null;
   },
   cursor: () => json('cursorpos'),
-  monitors: () => json('monitors'),
+  monitors: async () => (await json('monitors')).map(logicalRect),
+  logicalRect,
 };

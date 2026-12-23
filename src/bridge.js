@@ -6,6 +6,7 @@ const http = require('http');
 const path = require('path');
 
 const MAX_BODY = 8 * 1024 * 1024;
+const REQ_TIMEOUT_MS = 10000;
 
 function listen(server, port) {
   return new Promise((resolve, reject) => {
@@ -14,7 +15,8 @@ function listen(server, port) {
   });
 }
 
-// handlers: { activity(id), avatar(id, payload) }
+// handlers: { activity(id), avatar(id, payload), escape(id), status(id) }. Every report
+// is answered with status(id), since the extension can't be reached any other way.
 async function startBridge(dataDir, handlers) {
   const file = path.join(dataDir, 'bridge.json');
   let saved = {};
@@ -27,22 +29,41 @@ async function startBridge(dataDir, handlers) {
   };
 
   const server = http.createServer((req, res) => {
-    const m = req.url.match(/^\/(activity|avatar)\/([^/?]+)$/);
+    req.setTimeout(REQ_TIMEOUT_MS, () => {
+      if (!res.headersSent) res.writeHead(408).end();
+      req.destroy();
+    });
+    const m = (req.url || '').match(/^\/(activity|avatar|escape|status)\/([^/?]+)$/);
     const ok = req.method === 'POST' && m && validToken(req.headers['x-bot-bubble']);
     if (!ok) { res.writeHead(404).end(); return; }
+    let botId;
+    try {
+      botId = decodeURIComponent(m[2]);
+    } catch {
+      res.writeHead(400).end();
+      return;
+    }
     let size = 0;
+    let tooBig = false;
     const chunks = [];
     req.on('data', (c) => {
+      if (tooBig) return;
       size += c.length;
-      if (size > MAX_BODY) { req.destroy(); return; }
+      if (size > MAX_BODY) {
+        tooBig = true;
+        if (!res.headersSent) res.writeHead(413).end();
+        req.destroy();
+        return;
+      }
       chunks.push(c);
     });
     req.on('end', () => {
-      res.writeHead(204).end();
+      if (tooBig) return;
       try {
         const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        handlers[m[1]](decodeURIComponent(m[2]), payload);
+        if (m[1] !== 'status') handlers[m[1]]?.(botId, payload);
       } catch (e) { console.error(`bridge: ${e.message}`); }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(handlers.status?.(botId) || {}));
     });
   });
 
@@ -58,7 +79,11 @@ async function startBridge(dataDir, handlers) {
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ port, token }), { mode: 0o600 });
   fs.chmodSync(file, 0o600);
-  return { port, token };
+  return {
+    port,
+    token,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
 }
 
 module.exports = { startBridge };

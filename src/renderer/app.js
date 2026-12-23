@@ -2,25 +2,55 @@ const $ = (id) => document.getElementById(id);
 const api = window.dot;
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 let state = null;
-let pending = []; // attachment paths for the next cli message
+const pendingByProvider = new Map(); // provider id -> attachment paths for next cli message
 let shownMessages = '';
+let renderedTabsKey = '';
+let wasExpanded = false;
+
+const pendingFiles = (id = state?.provider) => {
+  if (!id) return [];
+  if (!pendingByProvider.has(id)) pendingByProvider.set(id, []);
+  return pendingByProvider.get(id);
+};
 
 function render(s) {
+  const justOpened = !wasExpanded && s.expanded;
+  wasExpanded = s.expanded;
   state = s;
   const { layout } = s;
-  document.body.className = [`h-${s.anchor.h}`, `v-${s.anchor.v}`, `t-${s.type}`,
-    layout.compact ? 'compact' : '', layout.tabs ? 'tabs' : ''].join(' ');
+
+  document.body.className = [
+    `h-${s.anchor.h}`,
+    `v-${s.anchor.v}`,
+    `t-${s.type}`,
+    s.expanded ? 'expanded' : '',
+    layout.compact ? 'compact' : '',
+    layout.tabs ? 'tabs' : '',
+  ].filter(Boolean).join(' ');
 
   const inset = (layout.dot.size - 56) / 2;
   Object.assign($('dot').style, { left: `${layout.dot.x + inset}px`, top: `${layout.dot.y + inset}px` });
-  $('dot').title = s.dot.label;
+  $('dot').title = s.unreadNames?.length
+    ? `${s.dot.label} · Unread: ${s.unreadNames.join(', ')}`
+    : s.dot.label;
   $('glyph').style.display = renderAvatar($('dot'), s.dot.avatar) ? 'none' : '';
   $('badge').hidden = !s.unread;
   $('locked').hidden = !s.locked;
 
   const box = (el, r) => {
+    const wasHidden = el.hidden;
     el.hidden = !r;
-    if (r) Object.assign(el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
+    if (r) {
+      Object.assign(el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.width}px`, height: `${r.height}px` });
+      if (justOpened || wasHidden) {
+        // Restart CSS open bloom cleanly even when re-opening mid-close.
+        el.classList.remove('bloom');
+        void el.offsetWidth;
+        el.classList.add('bloom');
+      }
+    } else {
+      el.classList.remove('bloom');
+    }
   };
   box($('card'), s.expanded && layout.card);
   box($('pill'), s.expanded && layout.pill);
@@ -29,6 +59,9 @@ function render(s) {
   if (layout.pill) {
     renderTabs(s);
     $('reload').hidden = s.type !== 'web' || layout.compact;
+    $('size-grow').hidden = s.large;
+    $('size-shrink').hidden = !s.large;
+    $('size').title = s.large ? 'Make the window smaller' : 'Make the window bigger';
   }
   if (s.type === 'web') $('web-hint').textContent = s.hint;
   if (s.type === 'app') {
@@ -38,20 +71,35 @@ function render(s) {
     $('app-name').textContent = s.label;
     $('app-name2').textContent = s.label;
   }
-  if (s.type === 'cli') renderChat(s);
+  if (s.type === 'cli') {
+    renderChat(s);
+    renderPending();
+  }
 }
 
+// Diff tabs in place so state broadcasts never destroy buttons mid-click or kill CSS transitions.
 function renderTabs(s) {
-  $('tabs').replaceChildren(...s.providers.map((p) => {
-    const b = document.createElement('button');
-    b.textContent = p.label;
-    b.classList.toggle('on', p.id === s.provider);
-    b.classList.toggle('unread', Boolean(s.unreadBy[p.id]));
-    b.onclick = () => api.setProvider(p.id);
-    b.title = p.label;
-    return b;
-  }));
-  $('tabs').querySelector('.on')?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  const tabsEl = $('tabs');
+  const key = s.providers.map((p) => `${p.id}:${p.label}`).join('\0');
+  if (key !== renderedTabsKey) {
+    renderedTabsKey = key;
+    tabsEl.replaceChildren(...s.providers.map((p) => {
+      const b = document.createElement('button');
+      b.dataset.id = p.id;
+      b.textContent = p.label;
+      b.title = p.label;
+      b.onclick = () => api.setProvider(p.id);
+      return b;
+    }));
+  }
+  let activeBtn = null;
+  for (const b of tabsEl.children) {
+    const on = b.dataset.id === s.provider;
+    b.classList.toggle('on', on);
+    b.classList.toggle('unread', Boolean(s.unreadBy[b.dataset.id]));
+    if (on) activeBtn = b;
+  }
+  activeBtn?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
 }
 
 // ---------- cli chat ----------
@@ -89,7 +137,7 @@ function chip(file, onRemove) {
     img.src = `file://${file.startsWith('/') ? '' : '/'}${encodeURI(file.replace(/\\/g, '/')).replace(/[?#]/g, encodeURIComponent)}`;
     c.append(img);
   }
-  c.append(file.split('/').pop());
+  c.append(file.split(/[\\/]/).pop());
   if (onRemove) {
     const x = document.createElement('button');
     x.type = 'button';
@@ -105,7 +153,8 @@ function renderChat(s) {
   $('new-chat').disabled = s.busy;
   $('input').placeholder = `Message ${s.label}`;
   $('send').disabled = s.busy || (s.busyAny && !s.busy);
-  const key = `${s.provider}:${s.messages.length}:${s.busy}`;
+  const lastTs = s.messages.length ? s.messages[s.messages.length - 1].ts : 0;
+  const key = `${s.provider}:${s.messages.length}:${lastTs}:${s.busy}`;
   if (key === shownMessages) return;
   shownMessages = key;
 
@@ -140,11 +189,13 @@ function renderChat(s) {
 }
 
 function renderPending() {
-  $('pending').replaceChildren(...pending.map((f, i) => chip(f, () => { pending.splice(i, 1); renderPending(); })));
+  const list = pendingFiles();
+  $('pending').replaceChildren(...list.map((f, i) => chip(f, () => { list.splice(i, 1); renderPending(); })));
 }
 
 function addFiles(paths) {
-  for (const p of paths) if (p && !pending.includes(p)) pending.push(p);
+  const list = pendingFiles();
+  for (const p of paths) if (p && !list.includes(p)) list.push(p);
   renderPending();
 }
 
@@ -157,10 +208,11 @@ function grow() {
 $('composer').addEventListener('submit', (e) => {
   e.preventDefault();
   const text = $('input').value.trim();
-  if (state.busyAny || !(text || pending.length)) return;
-  api.send(text, pending);
+  const list = pendingFiles();
+  if (state.busyAny || !(text || list.length)) return;
+  api.send(text, [...list]);
   $('input').value = '';
-  pending = [];
+  list.length = 0;
   renderPending();
   grow();
 });
@@ -185,19 +237,28 @@ $('input').addEventListener('paste', (e) => {
 // ---------- dot: click toggles the bubble; press-and-move drags (unless locked) ----------
 
 let press = null;
-$('dot').addEventListener('pointerdown', (e) => {
+const dotEl = $('dot');
+
+dotEl.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) return;
-  $('dot').setPointerCapture(e.pointerId);
+  dotEl.setPointerCapture(e.pointerId);
   press = { x: e.clientX, y: e.clientY, dragging: false };
 });
-$('dot').addEventListener('pointermove', (e) => {
-  if (!press || press.dragging || state.locked) return;
+dotEl.addEventListener('pointermove', (e) => {
+  // Local 60fps hover tracking for hover-only avatars (Grok Bot) — zero IPC!
+  const r = dotEl.getBoundingClientRect();
+  avatarHover(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2));
+
+  if (!press || press.dragging || state?.locked) return;
   if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6) {
     press.dragging = true;
     api.dragStart();
   }
 });
-$('dot').addEventListener('pointerup', () => {
+dotEl.addEventListener('pointerleave', () => {
+  avatarHover(null, null);
+});
+dotEl.addEventListener('pointerup', () => {
   if (!press) return;
   if (press.dragging) api.dragEnd();
   else api.toggle();
@@ -211,9 +272,9 @@ const endPress = () => {
   api.dragEnd();
   press = null;
 };
-$('dot').addEventListener('pointercancel', endPress);
-$('dot').addEventListener('lostpointercapture', endPress);
-$('dot').addEventListener('contextmenu', (e) => {
+dotEl.addEventListener('pointercancel', endPress);
+dotEl.addEventListener('lostpointercapture', endPress);
+dotEl.addEventListener('contextmenu', (e) => {
   e.preventDefault();
   api.menu();
 });
@@ -222,6 +283,7 @@ $('dot').addEventListener('contextmenu', (e) => {
 
 $('reload').onclick = () => api.reload();
 $('new-chat').onclick = () => { api.newThread(); $('input').focus(); };
+$('size').onclick = () => api.setLarge(!state.large);
 $('settings').onclick = () => api.openSettings();
 $('close').onclick = () => api.collapse();
 $('open-app').onclick = () => api.openApp();
@@ -230,3 +292,12 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape') api.collapse
 api.getState().then(render);
 api.onState(render);
 api.onLook(({ dx, dy }) => avatarLook(dx, dy));
+api.onClosing(() => {
+  wasExpanded = false;
+  document.body.classList.add('closing');
+});
+// A live face's next frame (main sends these only for the dot's own bot).
+api.onFrame((url) => {
+  const img = dotEl.dataset.avatar?.startsWith('frame|') && dotEl.querySelector('img.av');
+  if (img) img.src = url;
+});

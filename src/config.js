@@ -54,9 +54,20 @@ function normalize(cfg) {
   return cfg;
 }
 
+// Returns { config }, plus { error, brokenCopy } when the file couldn't be read. A typo
+// from editing by hand must not cost the user their bots: the next save would write the
+// defaults over them, so the file is kept under another name first. brokenCopy is null
+// if even that failed.
 function loadConfig() {
-  if (!fs.existsSync(configPath)) writeJson(configPath, DEFAULT_CONFIG);
-  return normalize(readJson(configPath, structuredClone(DEFAULT_CONFIG)));
+  const defaults = structuredClone(DEFAULT_CONFIG);
+  if (!fs.existsSync(configPath)) writeJson(configPath, defaults);
+  try {
+    return { config: normalize(JSON.parse(fs.readFileSync(configPath, 'utf8'))) };
+  } catch (e) {
+    let brokenCopy = `${configPath}.broken-${Date.now()}`;
+    try { fs.copyFileSync(configPath, brokenCopy); } catch { brokenCopy = null; }
+    return { config: normalize(defaults), brokenCopy, error: e.message };
+  }
 }
 
 function saveConfig(cfg) {

@@ -50,14 +50,16 @@ function botBubbleWideLoad(width) {
       try { (typeof fn === 'function' ? fn : fn.handleEvent).call(mql, { matches: mql.matches, media: mql.media }); } catch { /* the page's own handler */ }
     }
     window.dispatchEvent(new Event('resize'));
+    window.dispatchEvent(new CustomEvent('bot-bubble:wide-restore'));
   }
 
+  // Use textContent (not innerText) to avoid forcing synchronous reflow every 100ms.
   let last = -1;
   let since = Date.now();
   const tick = setInterval(() => {
-    const len = document.body ? document.body.innerText.length : 0;
+    const len = document.body ? (document.body.textContent || '').length : 0;
     if (len !== last) { last = len; since = Date.now(); return; }
     if (document.readyState === 'complete' && len > 0 && Date.now() - since >= QUIET) { clearInterval(tick); restore(); }
-  }, 100);
+  }, 150);
   setTimeout(() => { clearInterval(tick); restore(); }, MAX);
 }
