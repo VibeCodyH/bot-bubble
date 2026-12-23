@@ -9,6 +9,7 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "start": "electron .",
+    "test": "node --test test/*.test.js",
     "dist": "electron-builder --config electron-builder.config.js --linux",
     "dist:mac": "electron-builder --config electron-builder.config.js --mac",
     "dist:win": "electron-builder --config electron-builder.config.js --win"

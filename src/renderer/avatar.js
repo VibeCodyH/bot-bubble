@@ -10,7 +10,7 @@
 const pets = new Set();
 const PET = { cols: 8, rows: 11, blink: [1, 0], turnRows: [9, 10], restMs: 2500, near: 40 };
 
-function pet(el, url, m) {
+function pet(el, url) {
   const frame = document.createElement('div');
   const cellRatio = 0.923; // 192x208 cells
   Object.assign(frame.style, {
@@ -22,26 +22,41 @@ function pet(el, url, m) {
   const show = (c, r) => { frame.style.backgroundPosition = `${(c / (PET.cols - 1)) * 100}% ${(r / (PET.rows - 1)) * 100}%`; };
   let looking = 0;
   let blinkTimer = null;
+  let blinkEndTimer = null;
+  let stopped = false;
   const idle = () => {
+    if (stopped) return;
     show(0, 0);
     blinkTimer = setTimeout(() => {
-      if (!el.isConnected) return;
-      if (Date.now() - looking > PET.restMs) { show(PET.blink[0], PET.blink[1]); setTimeout(() => { if (Date.now() - looking > PET.restMs) show(0, 0); }, 140); }
+      if (stopped || !el.isConnected) return;
+      if (Date.now() - looking > PET.restMs) {
+        show(PET.blink[0], PET.blink[1]);
+        blinkEndTimer = setTimeout(() => {
+          if (!stopped && Date.now() - looking > PET.restMs) show(0, 0);
+        }, 140);
+      }
       idle();
     }, 2500 + Math.random() * 3500);
   };
   const entry = {
     el,
+    kind: 'pet',
     look(dx, dy) {
+      if (stopped) return;
       looking = Date.now();
       if (Math.hypot(dx, dy) < PET.near) { show(0, 0); return; }
       const deg = (Math.atan2(dx, -dy) * 180 / Math.PI + 360) % 360;
       const i = Math.round(deg / 22.5) % 16;
       show(i % 8, PET.turnRows[Math.floor(i / 8)]);
       clearTimeout(entry.rest);
-      entry.rest = setTimeout(() => { if (Date.now() - looking >= PET.restMs) show(0, 0); }, PET.restMs);
+      entry.rest = setTimeout(() => { if (!stopped && Date.now() - looking >= PET.restMs) show(0, 0); }, PET.restMs);
     },
-    stop() { clearTimeout(blinkTimer); clearTimeout(entry.rest); },
+    stop() {
+      stopped = true;
+      clearTimeout(blinkTimer);
+      clearTimeout(blinkEndTimer);
+      clearTimeout(entry.rest);
+    },
   };
   pets.add(entry);
   idle();
@@ -49,8 +64,8 @@ function pet(el, url, m) {
 
 // Grok Bot: its app draws the mark in code and has no page to mirror, so this is
 // our own take on it, in the shape and color of the agent you last opened there
-// (main.js reads those). Like the app, he sits still unless the cursor is over
-// him, and while the agent is working he keeps doing one of the app's
+// (grok-monitor.js reads those). Like the app, he sits still unless the cursor is
+// over him, and while the agent is working he keeps doing one of the app's
 // moves: a glance around, a spin, a squinting scan, or shrinking to a small dot
 // with dots orbiting him or rings pinging out.
 const GROK = { x: 7, y: 6, moveMin: 1200, moveMax: 3500 };
@@ -151,18 +166,31 @@ function grok(el, look) {
   const eyes = el.querySelector('.eyes');
   const fx = el.querySelector('.fx');
   const lids = el.querySelectorAll('.lid');
-  for (const n of [body, eyes, ...lids]) Object.assign(n.style, { transformBox: 'fill-box', transformOrigin: 'center', transition: 'transform 200ms ease-out' });
+  for (const n of [body, eyes, ...lids]) Object.assign(n.style, { transformBox: 'fill-box', transformOrigin: 'center', transition: 'transform 160ms ease-out' });
   Object.assign(face.style, { transformBox: 'view-box', transformOrigin: '50px 52px' });
   Object.assign(fx.style, { transformBox: 'view-box', transformOrigin: '50px 52px' });
+
+  let stopped = false;
+  const timers = new Set();
+  const activeAnims = new Set();
 
   const pose = (nx, ny) => {
     body.style.transform = `translate(${nx * 2}px, ${-ny * 2}px)`;
     eyes.style.transform = `translate(${nx * GROK.x}px, ${-ny * GROK.y}px) scale(${1 - 0.12 * Math.abs(nx)}, ${1 - 0.08 * Math.abs(ny)})`;
   };
   const squint = (on) => { for (const l of lids) l.style.transform = on ? 'scaleY(0.4)' : ''; };
-  const timers = new Set();
-  const wait = (ms) => new Promise((done) => { const t = setTimeout(() => { timers.delete(t); done(); }, ms); timers.add(t); });
-  const play = (node, frames, ms, opts = {}) => node.animate(frames, { duration: ms, easing: 'ease-in-out', ...opts }).finished.catch(() => {});
+  const wait = (ms) => new Promise((done) => {
+    if (stopped) { done(); return; }
+    const rec = { done, t: null };
+    rec.t = setTimeout(() => { timers.delete(rec); done(); }, ms);
+    timers.add(rec);
+  });
+  const play = (node, frames, ms, opts = {}) => {
+    if (stopped) return Promise.resolve();
+    const anim = node.animate(frames, { duration: ms, easing: 'ease-in-out', ...opts });
+    activeAnims.add(anim);
+    return anim.finished.catch(() => {}).finally(() => activeAnims.delete(anim));
+  };
   const dot = (attrs) => {
     const n = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
     for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
@@ -177,18 +205,23 @@ function grok(el, look) {
   const moves = {
     async glance() {
       pose(-1, 0); await wait(650);
+      if (stopped) return;
       pose(1, 0); await wait(650);
+      if (stopped) return;
       pose(0, 0);
     },
     async squint() {
       squint(true); await wait(200);
-      for (const [x, y] of [[-1, 0.4], [1, 0.4], [1, -0.6], [-1, -0.6]]) { pose(x, y); await wait(480); }
+      for (const [x, y] of [[-1, 0.4], [1, 0.4], [1, -0.6], [-1, -0.6]]) {
+        if (stopped) return;
+        pose(x, y);
+        await wait(480);
+      }
+      if (stopped) return;
       pose(0, 0); await wait(250);
       squint(false);
     },
     async spin() {
-      // One eased turn about the vertical axis: the eyes slide round the sphere,
-      // narrowing toward its edge, and are hidden while they're round the back.
       const rest = 0.2; // the eyes sit a little right of the body's front
       const frames = [];
       for (let i = 0; i <= 48; i++) {
@@ -225,51 +258,74 @@ function grok(el, look) {
   let prev = '';
   const next = () => {
     clearTimeout(entry.idle);
-    if (working) entry.idle = setTimeout(perform, GROK.moveMin + Math.random() * (GROK.moveMax - GROK.moveMin));
+    if (!stopped && working) entry.idle = setTimeout(perform, GROK.moveMin + Math.random() * (GROK.moveMax - GROK.moveMin));
   };
   async function perform() {
-    if (busy || !working || !el.isConnected) return;
+    if (stopped || busy || !working || !el.isConnected) return;
     const names = Object.keys(moves).filter((n) => n !== prev);
     prev = names[Math.floor(Math.random() * names.length)];
     busy = true;
     pose(0, 0);
     await moves[prev]();
     busy = false;
+    if (stopped) return;
     pose(...(hover || [0, 0]));
     next();
   }
 
   const entry = {
     el,
+    kind: 'grok',
     look(dx, dy) {
-      // Like the app, he only follows the cursor while it's over him: from rest
-      // with it at his middle to a full turn with it at his edge.
-      const r = (el.clientWidth || 56) / 2;
-      hover = Math.hypot(dx, dy) <= r ? [dx / r, -dy / r] : null;
+      if (stopped) return;
+      if (dx === null || dy === null) {
+        hover = null;
+      } else {
+        const r = (el.clientWidth || 56) / 2;
+        hover = Math.hypot(dx, dy) <= r ? [dx / r, -dy / r] : null;
+      }
       if (!busy) pose(...(hover || [0, 0]));
     },
     setWorking(on) {
-      if (on === working) return;
+      if (stopped || on === working) return;
       working = on;
       next();
     },
     stop() {
+      stopped = true;
       clearTimeout(entry.idle);
-      for (const t of timers) clearTimeout(t);
+      for (const rec of timers) {
+        clearTimeout(rec.t);
+        rec.done();
+      }
+      timers.clear();
+      for (const anim of activeAnims) anim.cancel();
+      activeAnims.clear();
     },
   };
   pets.add(entry);
   next();
 }
 
-// Called with the cursor's offset from the dot's center whenever it moves.
+// Called with the cursor's global offset from the dot's center (for sprite pets).
 // eslint-disable-next-line no-unused-vars
 function avatarLook(dx, dy) {
   for (const p of pets) {
     if (!p.el.isConnected) { p.stop(); pets.delete(p); continue; }
-    p.look(dx, dy);
+    if (p.kind === 'pet') p.look(dx, dy);
   }
 }
+
+// Called with the local pointer offset inside #dot (or null on pointerleave) for
+// hover-only avatars like Grok Bot — 60fps with zero main-process cursor polling.
+// eslint-disable-next-line no-unused-vars
+function avatarHover(dx, dy) {
+  for (const p of pets) {
+    if (!p.el.isConnected) { p.stop(); pets.delete(p); continue; }
+    if (p.kind === 'grok') p.look(dx, dy);
+  }
+}
+
 // eslint-disable-next-line no-unused-vars
 function renderAvatar(box, av) {
   // A live face's frames swap into the same <img>, so it doesn't flicker.
@@ -293,7 +349,7 @@ function renderAvatar(box, av) {
     el = Object.assign(document.createElement('video'), { muted: true, loop: true, autoplay: true, playsInline: true, src: av.url });
   } else if (av.kind === 'sprite' && av.meta.grid && av.meta.grid.cols === PET.cols && av.meta.grid.rows === PET.rows) {
     el = document.createElement('div');
-    pet(el, av.url, av.meta);
+    pet(el, av.url);
   } else if (av.kind === 'sprite') {
     // The sprite keeps its native frame size; a wrapper scales it to fit the circle,
     // so keyframes that animate transform on the frame itself don't fight the fit.
@@ -312,10 +368,12 @@ function renderAvatar(box, av) {
     });
     wrap.append(frame);
     el.append(wrap);
-    requestAnimationFrame(() => {
+    const fit = () => {
       const size = box.clientWidth || 56;
       wrap.style.transform = `translate(-50%, -50%) scale(${size / Math.max(m.width, m.height)})`;
-    });
+    };
+    if (box.clientWidth) fit();
+    else requestAnimationFrame(fit);
     for (const a of m.animations) {
       const t = { ...a.timing, iterations: a.timing.iterations === 'Infinity' ? Infinity : a.timing.iterations };
       try { frame.animate(a.keyframes, t); } catch { /* a property this page can't animate */ }

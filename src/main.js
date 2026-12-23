@@ -1,8 +1,6 @@
-const { app, BrowserWindow, Menu, Tray, WebContentsView, ipcMain, nativeImage, screen, session, shell, dialog } = require('electron');
-const crypto = require('crypto');
+const { app, BrowserWindow, Menu, Tray, WebContentsView, ipcMain, nativeImage, powerMonitor, screen, session, shell, dialog } = require('electron');
 const fs = require('fs');
 const path = require('path');
-const { pathToFileURL } = require('url');
 const { spawn } = require('child_process');
 const hypr = require('./hyprland');
 const { loadConfig, saveConfig, loadState, saveState, configPath, dataDir } = require('./config');
@@ -10,22 +8,21 @@ const presets = require('./presets');
 const agents = require('./agents');
 const browser = require('./browser');
 const { startBridge } = require('./bridge');
+const { DOT, EXP_W, EXP_H, HEADER, PAD, inside, computeAnchor, computeLayout } = require('./layout');
+const { createUnreadTracker } = require('./unread');
+const { isGrokBot, drawsGrok, createGrokMonitor } = require('./grok-monitor');
+const { createAvatarStore } = require('./avatars');
 
 // Web sign-ins live under userData. Pin it so a packaged build's product name
 // doesn't move it away from ~/.config/bot-bubble.
 app.setPath('userData', path.join(app.getPath('appData'), 'bot-bubble'));
 
-// Geometry (logical px). Collapsed, the window is just the dot. Expanded, the
-// dot stays where it was and the bubble opens toward the middle of the screen.
-const DOT = 72;
-const EXP_W = 440;
-const EXP_H = 700;
-const HEADER = 48;
-const PAD = 8;
 const TITLE = 'bot-bubble';
 const SETTINGS_TITLE = 'Bot Bubble Settings';
 const AUTOSTART = path.join(app.getPath('home'), '.config', 'autostart', 'bot-bubble.desktop');
 const MAX_MESSAGES = 100;
+const OPEN_REVEAL_MS = 135;
+const CLOSE_ANIM_MS = 145;
 const WEB_PERMISSIONS = new Set(['media', 'notifications', 'clipboard-sanitized-write', 'fullscreen']);
 const inContainer = fs.existsSync('/run/.containerenv');
 const SUPPORT_URL = 'https://github.com/VibeCodyH/bot-bubble#support';
@@ -35,10 +32,10 @@ const saved = loadState();
 const state = {
   pos: saved.pos || null,          // top-left of the dot, global logical coords
   locked: Boolean(saved.locked),
+  large: Boolean(saved.large),
   active: cfg.providers.some((p) => p.id === saved.active && p.enabled !== false) ? saved.active : cfg.active,
   expanded: false,
   anchor: { h: 'right', v: 'bottom' },
-  unread: {},
   threads: saved.threads || {}, // cli provider id -> { sessionId, messages }
   busy: null,                   // { id, cancel } while an agent is answering
   browserError: {},             // provider id -> last real-browser launch error
@@ -47,6 +44,30 @@ const state = {
 let win = null;
 let settingsWin = null;
 let bridge = null; // loopback endpoint for real-browser bots' extension
+let webPreloadFile = null;
+let hyprAddr = null;
+let systemSuspended = false;
+let collapseTimer = null;
+let revealTimer = null;
+let closing = false;
+let pendingOpenReveal = false;
+
+const views = new Map(); // provider id -> { view, url, lastVisible, lastWantFrames, lastThrottled }
+const unread = createUnreadTracker();
+const avatars = createAvatarStore(dataDir);
+
+const enabled = () => cfg.providers.filter((p) => p.enabled !== false);
+const provider = (id = state.active) => cfg.providers.find((p) => p.id === id) || enabled()[0] || cfg.providers[0];
+const isEnabled = (p) => Boolean(p && p.enabled !== false);
+const embedded = (p) => p?.type === 'web' && p.browser !== true;  // lives in our WebContentsView
+const inBrowser = (p) => p?.type === 'web' && p.browser === true; // lives in a real browser window
+// An app's own window parked over the card. Needs Hyprland; elsewhere the tab shows an Open button.
+const parkedApp = (p) => p?.type === 'app' && p.park !== false && hypr.available;
+const external = (p) => inBrowser(p) || parkedApp(p);
+// The dot shows the default bot when one is set (that's what a click opens), else the active one.
+const dotProvider = () => enabled().find((p) => p.id === cfg.settings.defaultBot) || provider();
+const persist = () => saveState({ pos: state.pos, locked: state.locked, large: state.large, active: state.active, threads: state.threads });
+const thread = (id = state.active) => (state.threads[id] ||= { sessionId: null, messages: [] });
 
 // Sandboxed preloads can't require local files, so the web preload is built
 // from page-watch.js + wide-load.js + web-preload.js at startup.
@@ -56,233 +77,22 @@ function webPreload() {
   fs.writeFileSync(file, ['page-watch.js', 'wide-load.js', 'web-preload.js'].map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n'));
   return file;
 }
-let webPreloadFile = null;
-let hyprAddr = null;
-const views = new Map(); // provider id -> WebContentsView
 
-const provider = (id = state.active) => cfg.providers.find((p) => p.id === id);
-const enabled = () => cfg.providers.filter((p) => p.enabled !== false);
-const embedded = (p) => p?.type === 'web' && p.browser !== true;  // lives in our WebContentsView
-const inBrowser = (p) => p?.type === 'web' && p.browser === true; // lives in a real browser window
-// An app's own window parked over the card. Needs Hyprland; elsewhere the tab shows an Open button.
-const parkedApp = (p) => p?.type === 'app' && p.park !== false && hypr.available;
-const external = (p) => inBrowser(p) || parkedApp(p);
-// The dot shows the default bot when one is set (that's what a click opens), else the active one.
-const dotProvider = () => enabled().find((p) => p.id === cfg.settings.defaultBot) || provider();
-const persist = () => saveState({ pos: state.pos, locked: state.locked, active: state.active, threads: state.threads });
-const thread = (id = state.active) => (state.threads[id] ||= { sessionId: null, messages: [] });
-
-// The bot's own avatar, mirrored from its page (see web-preload.js) and kept on
-// disk so it's there at startup. { kind: 'video' | 'img', url }
-const avatarDir = path.join(dataDir, 'avatars');
-const botAvatars = new Map();
-for (const f of fs.existsSync(avatarDir) ? fs.readdirSync(avatarDir) : []) {
-  const m = f.match(/^(.+)\.(video|img|sprite)\.[0-9a-f]{12}$/);
-  if (!m) continue;
-  let meta;
-  if (m[2] === 'sprite') {
-    try { meta = JSON.parse(fs.readFileSync(path.join(avatarDir, `${f}.json`), 'utf8')); } catch { continue; }
-  }
-  botAvatars.set(m[1], { kind: m[2], url: pathToFileURL(path.join(avatarDir, f)).href, meta });
-}
-
-const AVATAR_KINDS = new Set(['video', 'img', 'sprite', 'frame']);
-const MAX_FRAME = 512 * 1024;
-const frameSaves = new Map();
-function saveBotAvatar(id, { kind, data, url, meta }) {
-  if (!AVATAR_KINDS.has(kind)) return;
-  // A face the page draws live: keep the latest frame in memory, and on disk now and then
-  // as a still so the dot has a face at startup.
-  if (kind === 'frame') {
-    if (typeof url !== 'string' || url.length > MAX_FRAME || !url.startsWith('data:image/png;base64,')) return;
-    botAvatars.set(id, { kind, url });
-    if (!frameSaves.has(id)) {
-      frameSaves.set(id, setTimeout(() => {
-        frameSaves.delete(id);
-        const buf = Buffer.from(botAvatars.get(id)?.url?.split(',')[1] || '', 'base64');
-        if (!buf.length) return;
-        const name = `${id}.img.${crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12)}`;
-        fs.mkdirSync(avatarDir, { recursive: true });
-        for (const f of fs.readdirSync(avatarDir)) if (f.startsWith(`${id}.`) && f !== name) fs.rmSync(path.join(avatarDir, f), { force: true });
-        fs.writeFileSync(path.join(avatarDir, name), buf);
-      }, 5000));
-    }
-    return;
-  }
-  if (url) { if (/^https:\/\//.test(url) && kind !== 'sprite') botAvatars.set(id, { kind, url }); return; }
-  if (!data || (kind === 'sprite' && !meta)) return;
-  const buf = Buffer.from(data);
-  const name = `${id}.${kind}.${crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12)}`;
-  fs.mkdirSync(avatarDir, { recursive: true });
-  for (const f of fs.readdirSync(avatarDir)) if (f.startsWith(`${id}.`) && f !== name) fs.rmSync(path.join(avatarDir, f), { force: true });
-  fs.writeFileSync(path.join(avatarDir, name), buf);
-  if (kind === 'sprite') fs.writeFileSync(path.join(avatarDir, `${name}.json`), JSON.stringify(meta));
-  botAvatars.set(id, { kind, url: pathToFileURL(path.join(avatarDir, name)).href, meta });
-}
-
-// Grok Bot's app draws its mark in code, so there's nothing to mirror; the
-// renderer draws its own version (avatar.js).
-const isGrokBot = (p) => p.type === 'app' && path.basename(p.command?.[0] || '') === 'grok-bot';
-// A Grok Bot on grok.com: /bot/<agent id>, or '' for /bot (whichever Bot you open).
-// Its page has no avatar image to mirror, only your profile photo.
-const grokWebAgent = (p) => {
-  const m = p.type === 'web' && (p.url || '').match(/^https:\/\/grok\.com\/bot(?:\/([\w-]+))?\/?$/i);
-  return m ? m[1] || '' : null;
-};
-const drawsGrok = (p) => isGrokBot(p) || grokWebAgent(p) !== null;
-
-// Each Grok Bot agent picks a body shape and color. The app caches its roster
-// and the last agent you opened under its own data folder, one file per slice,
-// named in base32. We read just the shape and color of each agent.
 const grokStore = path.join(app.getPath('appData'), 'Grok Bot', 'sand-client-persistence');
-let grokLook = null; // { shape, color, agent, looks: { [agent id]: { shape, color } } }
-
-function base32(s) {
-  const abc = 'abcdefghijklmnopqrstuvwxyz234567';
-  const out = [];
-  let bits = 0;
-  let val = 0;
-  for (const c of s) {
-    const i = abc.indexOf(c);
-    if (i < 0) return '';
-    val = ((val << 5) | i) & 0xfff;
-    bits += 5;
-    if (bits >= 8) { bits -= 8; out.push((val >> bits) & 0xff); }
-  }
-  return Buffer.from(out).toString('utf8');
-}
-
-function readGrokLook() {
-  const slices = new Map(); // account prefix -> { roster, agent, mtime }
-  let files = [];
-  try { files = fs.readdirSync(grokStore); } catch { return null; }
-  for (const f of files) {
-    const m = base32(f.replace(/\.blob$/, '')).match(/^(.*)\.(roster\.last-roster|selection\.last-agent)$/);
-    if (!m) continue;
-    const file = path.join(grokStore, f);
-    const s = slices.get(m[1]) || {};
-    s[m[2] === 'roster.last-roster' ? 'roster' : 'agent'] = file;
-    if (m[2] === 'roster.last-roster') { try { s.mtime = fs.statSync(file).mtimeMs; } catch { /* gone mid-read */ } }
-    slices.set(m[1], s);
-  }
-  // Several accounts can be cached; the one whose roster changed last is in use.
-  const s = [...slices.values()].filter((x) => x.roster).sort((a, b) => (b.mtime || 0) - (a.mtime || 0))[0];
-  if (!s) return null;
-  try {
-    const rows = JSON.parse(fs.readFileSync(s.roster, 'utf8')).value?.rows || [];
-    let id = null;
-    try { id = JSON.parse(fs.readFileSync(s.agent, 'utf8')).value?.agentId; } catch { /* no agent opened yet */ }
-    const look = (r) => ({ shape: String(r.avatarShape || ''), color: String(r.avatarColor || '') });
-    const row = rows.find((r) => r.id === id) || rows[0];
-    return row ? { ...look(row), agent: String(row.id), looks: Object.fromEntries(rows.map((r) => [String(r.id), look(r)])) } : null;
-  } catch { return null; }
-}
-
-// Grok Bot doesn't record when an agent is busy, and its agents run in the
-// cloud, so "working" is a best guess from two things we can see. While its
-// window is showing, the renderer works hard during a run and sits near zero
-// otherwise (read from /proc, Linux only). Hidden, that window is throttled, so
-// a new message saved to the agent's chat history counts as well.
-const GROK_BUSY = { pollMs: 2000, share: 0.06, holdMs: 6000, chatHoldMs: 8000 };
-let grokWorking = false;
-let grokCpuAt = 0;
-let grokChatAt = 0;
-
-function refreshGrokWorking() {
-  const now = Date.now();
-  const working = now - grokCpuAt < GROK_BUSY.holdMs || now - grokChatAt < GROK_BUSY.chatHoldMs;
-  if (working !== grokWorking) { grokWorking = working; broadcast(); }
-}
-
-function grokRenderers() {
-  const pids = [];
-  for (const pid of fs.readdirSync('/proc')) {
-    if (!/^\d+$/.test(pid)) continue;
-    let cmd = '';
-    try { cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8'); } catch { continue; }
-    // Electron may fold the whole command line into argv[0].
-    if (path.basename(cmd.split('\0')[0].split(' --')[0]) === 'grok-bot' && cmd.includes('--type=renderer')) pids.push(pid);
-  }
-  return pids;
-}
-
-function cpuTicks(pid) {
-  // utime and stime, fields 14 and 15; the name before them can hold spaces.
-  const f = fs.readFileSync(`/proc/${pid}/stat`, 'utf8').split(')').pop().trim().split(' ');
-  return Number(f[11]) + Number(f[12]);
-}
-
-function watchGrokWork() {
-  let pids = [];
-  let last = null;
-  const sample = () => {
-    let ticks = 0;
-    try {
-      if (!pids.length) pids = grokRenderers();
-      for (const pid of pids) ticks += cpuTicks(pid);
-    } catch { pids = []; last = null; return; } // a renderer went away; find them again
-    const now = Date.now();
-    if (pids.length && last && ticks - last.ticks > GROK_BUSY.share * 100 * ((now - last.at) / 1000)) grokCpuAt = now;
-    last = pids.length ? { ticks, at: now } : null;
-  };
-  setInterval(() => {
-    if (!cfg.providers.some(isGrokBot)) return;
-    if (process.platform === 'linux') sample();
-    refreshGrokWorking();
-  }, GROK_BUSY.pollMs);
-}
-
-function watchGrokRoster() {
-  const update = () => {
-    const next = readGrokLook();
-    if (JSON.stringify(next) === JSON.stringify(grokLook)) return;
-    grokLook = next;
+const grokMonitor = createGrokMonitor({
+  storeDir: grokStore,
+  isActive: () => !systemSuspended && enabled().some(isGrokBot)
+    && (isGrokBot(dotProvider()) || Boolean(settingsWin && !settingsWin.isDestroyed())),
+  onLookChange: () => {
     broadcast();
     settingsWin?.webContents.send('settings:avatars');
-  };
-  grokLook = readGrokLook();
-  let timer = null;
-  try {
-    let pickedAt = 0;
-    fs.watch(grokStore, (_e, f) => {
-      const name = f ? base32(f.replace(/\.blob.*$/, '')) : '';
-      if (name.endsWith('.selection.last-agent')) pickedAt = Date.now();
-      // Opening an agent re-saves its chat too, so only count saves after that.
-      else if (grokLook?.agent && name.includes(`.transcript.replicas.${grokLook.agent}`) && Date.now() - pickedAt > 3000) {
-        grokChatAt = Date.now();
-        refreshGrokWorking();
-      }
-      clearTimeout(timer);
-      timer = setTimeout(update, 500);
-    });
-  } catch { /* Grok Bot isn't installed or hasn't run yet */ }
-}
+  },
+  onWorkingChange: () => broadcast(),
+});
 
-// "bot": the bot's own (animated) avatar when we have one; else the custom image; else the default.
-function avatarFor(p) {
-  const mode = p.avatarMode || (p.type === 'web' || isGrokBot(p) ? 'bot' : 'custom');
-  if (mode === 'bot' && isGrokBot(p)) return { kind: 'grok', shape: grokLook?.shape, color: grokLook?.color, working: grokWorking };
-  // Shape and color come from the desktop app's cache when it's installed.
-  if (mode === 'bot' && drawsGrok(p)) {
-    const id = grokWebAgent(p);
-    const look = id ? grokLook?.looks[id] : grokLook;
-    return { kind: 'grok', shape: look?.shape, color: look?.color, working: false };
-  }
-  if (mode === 'bot' && botAvatars.has(p.id)) return botAvatars.get(p.id);
-  const url = avatarUrl(p);
-  return url ? { kind: 'img', url } : null;
-}
-
-function avatarUrl(p) {
-  for (const c of [].concat(p.avatar || [])) {
-    for (const f of [c, `/run/host${c}`]) if (fs.existsSync(f)) return pathToFileURL(f).href;
-  }
-  return '';
-}
+const avatarFor = (p) => avatars.forProvider(p, { grokLook: grokMonitor.look, grokWorking: grokMonitor.working });
 
 // ---------- geometry ----------
-
-const inside = (pt, b) => pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height;
 
 async function monitors() {
   if (!hypr.available) return screen.getAllDisplays().map((d) => d.workArea);
@@ -300,41 +110,26 @@ async function defaultPos() {
 }
 
 function layout() {
-  const { h, v } = state.anchor;
-  if (!state.expanded) {
-    return { win: { x: state.pos.x, y: state.pos.y, width: DOT, height: DOT }, dot: { x: 0, y: 0, size: DOT } };
-  }
-  // Stacked outward from the dot: dot, bot bar (optional), gap, chat card.
-  // A real-browser bot's card is its own window, so ours stops at the bar.
-  const tabs = cfg.settings.showTabs !== false;
-  const bar = tabs ? HEADER : 0;
-  const outside = external(provider());
-  const cardH = Math.min(EXP_H - DOT - HEADER - PAD, (state.anchor.room ?? Infinity) - DOT - bar - PAD);
-  const height = DOT + bar + (outside ? 0 : PAD + cardH);
-  const x = h === 'right' ? state.pos.x + DOT - EXP_W : state.pos.x;
-  const y = v === 'bottom' ? state.pos.y + DOT - height : state.pos.y;
-  const dotY = v === 'bottom' ? height - DOT : 0;
-  const barY = v === 'bottom' ? dotY - bar : DOT;
-  const card = { x: PAD, y: v === 'bottom' ? barY - PAD - cardH : barY + bar + PAD, width: EXP_W - 2 * PAD, height: cardH };
-  return {
-    compact: outside,
-    tabs,
-    win: { x, y, width: EXP_W, height },
-    dot: { x: h === 'right' ? EXP_W - DOT : 0, y: dotY, size: DOT },
-    pill: tabs ? { x: 0, y: barY, width: EXP_W, height: HEADER } : null,
-    card: outside ? null : card,
-    browser: outside ? { x: x + card.x, y: y + card.y, width: card.width, height: card.height, right: h === 'right', bottom: v === 'bottom' } : null,
-  };
+  return computeLayout({
+    pos: state.pos,
+    expanded: state.expanded,
+    anchor: state.anchor,
+    large: state.large,
+    showTabs: cfg.settings.showTabs,
+    outside: external(provider()),
+  });
 }
 
 let placed = null; // last bounds we put the window at
-async function place(b, { refreshPointer = true } = {}) {
+async function place(b, { refreshPointer = true, moveOnly = false } = {}) {
   if (hyprAddr) {
     // One round trip: the compositor resizes and moves in the same tick, so the
     // dot never visibly jumps and there's nothing to wait on.
     const w = `window = "address:${hyprAddr}"`;
-    let lua = `hl.dispatch(hl.dsp.window.resize({ ${w}, x = ${b.width}, y = ${b.height} })) `
-      + `hl.dispatch(hl.dsp.window.move({ ${w}, x = ${b.x}, y = ${b.y} }))`;
+    let lua = moveOnly
+      ? `hl.dispatch(hl.dsp.window.move({ ${w}, x = ${b.x}, y = ${b.y} }))`
+      : `hl.dispatch(hl.dsp.window.resize({ ${w}, x = ${b.width}, y = ${b.height} })) `
+        + `hl.dispatch(hl.dsp.window.move({ ${w}, x = ${b.x}, y = ${b.y} }))`;
     // Wayland only tells us where the pointer is when it moves. If the window
     // changed under a still cursor, our idea of it is stale and the next click
     // misses; re-warping to the same spot makes the compositor send it again.
@@ -364,13 +159,7 @@ function applyLayout() {
 
 async function layoutPass() {
   const m = await monitorAt({ x: state.pos.x + DOT / 2, y: state.pos.y + DOT / 2 });
-  state.anchor = {
-    h: state.pos.x + DOT / 2 > m.x + m.width / 2 ? 'right' : 'left',
-    v: state.pos.y + DOT / 2 > m.y + m.height / 2 ? 'bottom' : 'top',
-  };
-  // The half the dot is in is the roomier side, but a dot near the middle can
-  // still lack room for the whole bubble; the card shortens to fit.
-  state.anchor.room = state.anchor.v === 'bottom' ? state.pos.y + DOT - m.y : m.y + m.height - state.pos.y;
+  state.anchor = computeAnchor(state.pos, m);
   const l = layout();
   await place(l.win).catch((e) => console.error(e.message));
   if (layoutAgain) return; // state changed while placing; the next pass lays out the new state
@@ -416,11 +205,43 @@ function guardPopups(wc, ses) {
   wc.on('did-create-window', (child) => guardPopups(child.webContents, ses));
 }
 
+function isBotVisible(id) {
+  return state.expanded && !closing && state.active === id;
+}
+
 function markUnread(id) {
-  const visible = state.expanded && state.active === id;
-  if (visible || state.unread[id]) return;
-  state.unread[id] = true;
-  broadcast();
+  const p = cfg.providers.find((x) => x.id === id);
+  if (unread.mark(id, { enabled: isEnabled(p), visible: isBotVisible(id) })) broadcast();
+}
+
+// Dynamically throttle hidden WebContentsViews and pause live canvas face capture
+// whenever that bot isn't on the dot — eliminates background GPU/CPU burn.
+function syncViewPerformance() {
+  const dotId = dotProvider().id;
+  const settingsOpen = Boolean(settingsWin && !settingsWin.isDestroyed());
+  for (const [id, entry] of views) {
+    const wc = entry.view.webContents;
+    if (wc.isDestroyed()) continue;
+    const p = cfg.providers.find((x) => x.id === id);
+    const visible = isBotVisible(id);
+    const mode = p?.avatarMode || 'bot';
+    const wantFrames = !state.expanded && mode === 'bot' && (dotId === id || settingsOpen);
+    const keepUnthrottled = visible || (wantFrames && avatars.get(id)?.kind === 'frame');
+    const throttle = !keepUnthrottled;
+
+    if (entry.lastVisible !== visible) {
+      entry.lastVisible = visible;
+      wc.send('view:visible', visible);
+    }
+    if (entry.lastWantFrames !== wantFrames) {
+      entry.lastWantFrames = wantFrames;
+      wc.send('view:want-frames', wantFrames);
+    }
+    if (entry.lastThrottled !== throttle) {
+      entry.lastThrottled = throttle;
+      wc.setBackgroundThrottling(throttle);
+    }
+  }
 }
 
 function createView(p) {
@@ -429,7 +250,7 @@ function createView(p) {
       partition: `persist:${p.id}`,
       preload: (webPreloadFile ||= webPreload()),
       additionalArguments: Number(p.loadWidth) > 0 ? [`--bot-bubble-load-width=${Number(p.loadWidth)}`] : [],
-      backgroundThrottling: false, // keep watching for replies while hidden
+      backgroundThrottling: true, // lifted dynamically when visible or streaming a dot face
     },
   });
   prepareSession(view.webContents.session, p.id);
@@ -437,57 +258,103 @@ function createView(p) {
   view.setVisible(false);
   view.setBounds({ x: PAD, y: 0, width: EXP_W - 2 * PAD, height: EXP_H - DOT - HEADER - PAD });
   const wc = view.webContents;
+  const entry = { view, url: p.url, lastVisible: null, lastWantFrames: null, lastThrottled: true };
   guardPopups(wc, wc.session);
-  wc.on('page-title-updated', (_e, title) => { if (/^\(\d+\)/.test(title)) markUnread(p.id); });
+
+  wc.on('did-start-navigation', (_e, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) unread.resetView(p.id);
+  });
+  wc.on('did-finish-load', () => {
+    unread.markTitleReady(p.id, wc.getTitle());
+    entry.lastVisible = null;
+    entry.lastWantFrames = null;
+    syncViewPerformance();
+  });
+  wc.on('page-title-updated', (_e, title) => {
+    const cur = cfg.providers.find((x) => x.id === p.id);
+    if (!cur || !sameSite(wc.getURL(), cur.url)) return;
+    if (unread.onTitleUpdate(p.id, title, { enabled: isEnabled(cur), visible: isBotVisible(p.id) })) {
+      broadcast();
+    }
+  });
   // Esc closes the bubble even while the bot's page has focus.
   wc.on('before-input-event', (_e, input) => { if (input.type === 'keyDown' && input.key === 'Escape') setExpanded(false); });
   wc.loadURL(p.url);
   win.contentView.addChildView(view);
-  views.set(p.id, { view, url: p.url });
+  views.set(p.id, entry);
+  syncViewPerformance();
   return view;
 }
 
 function destroyView(id) {
   const v = views.get(id);
   if (!v) return;
+  unread.resetView(id);
   win.contentView.removeChildView(v.view);
   v.view.webContents.close();
   views.delete(id);
 }
 
+function cancelReveal() {
+  if (!revealTimer) return;
+  clearTimeout(revealTimer);
+  revealTimer = null;
+}
+
 function syncViews(l = layout()) {
+  cancelReveal();
   const p = provider();
-  if (state.expanded && embedded(p) && !views.has(p.id)) createView(p);
+  const activeOpen = state.expanded && !closing;
+  if (activeOpen && embedded(p) && !views.has(p.id)) createView(p);
   for (const b of cfg.providers.filter(external)) {
-    if (state.expanded && b.id === state.active) {
+    if (activeOpen && b.id === state.active) {
+      if (isGrokBot(b)) grokMonitor.nudgeScan();
       (parkedApp(b) ? browser.showApp(b, l.browser) : browser.show(b, l.browser, dataDir, bridge)).then(() => {
         // The bubble may have closed while the browser was starting.
-        if (!(state.expanded && state.active === b.id)) browser.hide(b.id, dataDir);
+        if (!(state.expanded && !closing && state.active === b.id)) browser.hide(b.id, dataDir);
         if (state.browserError[b.id]) { delete state.browserError[b.id]; broadcast(); }
       }).catch((e) => { state.browserError[b.id] = e.message; broadcast(); });
     } else {
       browser.hide(b.id, dataDir);
     }
   }
+  const delayReveal = pendingOpenReveal;
+  pendingOpenReveal = false;
   for (const [id, { view }] of views) {
-    const show = state.expanded && id === state.active;
+    const show = activeOpen && id === state.active;
     if (!show && !cfg.settings.keepLoaded) { destroyView(id); continue; }
-    if (show) view.setBounds(l.card);
-    if (view.getVisible() !== show) view.setVisible(show);
+    if (show) {
+      view.setBounds(l.card);
+      if (!view.getVisible()) {
+        if (delayReveal) {
+          // Let the glass card's spring bloom play visibly before revealing the web view.
+          revealTimer = setTimeout(() => {
+            revealTimer = null;
+            const cur = views.get(id);
+            if (!cur || !isBotVisible(id) || cur.view.webContents.isDestroyed()) return;
+            cur.view.setVisible(true);
+            cur.view.webContents.focus();
+          }, OPEN_REVEAL_MS);
+        } else {
+          view.setVisible(true);
+        }
+      }
+    } else if (view.getVisible()) {
+      view.setVisible(false);
+    }
   }
+  syncViewPerformance();
 }
 
-// A live face sends up to 10 frames a second. Those go straight to the dot's image:
-// a full broadcast rebuilds the tab bar each time, which eats clicks on the tabs.
-function avatarChanged(id, before) {
-  const now = botAvatars.get(id);
-  if (now?.url === before?.url) return;
-  // Only while the bubble is closed: repainting the dot that often beside an open bot
-  // looks to be what leaves its page drawn blank until it's scrolled.
-  if (now?.kind === 'frame' && before?.kind === 'frame') {
-    if (!state.expanded && dotProvider().id === id && win && !win.isDestroyed()) win.webContents.send('frame', now.url);
+// A live face sends up to 8 frames a second. Those go straight to the dot's image:
+// a full broadcast isn't needed for frame swaps.
+function handleAvatarUpdate(id, res) {
+  if (!res.changed) return;
+  if (res.kind === 'frame' && res.prevKind === 'frame') {
+    if (!state.expanded && dotProvider().id === id && win && !win.isDestroyed()) win.webContents.send('frame', res.url);
     return;
   }
+  syncViewPerformance();
   broadcast();
   settingsWin?.webContents.send('settings:avatars');
 }
@@ -495,16 +362,21 @@ function avatarChanged(id, before) {
 ipcMain.on('web:avatar', (e, a) => {
   for (const [id, { view }] of views) {
     if (view.webContents !== e.sender) continue;
+    const p = cfg.providers.find((x) => x.id === id);
     // A sign-in page's round profile photo isn't the bot's face.
-    if (!sameSite(view.webContents.getURL(), provider(id)?.url)) continue;
-    const before = botAvatars.get(id);
-    saveBotAvatar(id, a);
-    avatarChanged(id, before);
+    if (!p || !sameSite(view.webContents.getURL(), p.url)) continue;
+    handleAvatarUpdate(id, avatars.save(id, a));
   }
 });
 
 ipcMain.on('web:activity', (e) => {
-  for (const [id, { view }] of views) if (view.webContents === e.sender) markUnread(id);
+  for (const [id, { view }] of views) {
+    if (view.webContents !== e.sender) continue;
+    const p = cfg.providers.find((x) => x.id === id);
+    // Ignore login/SSO/Cloudflare redirects outside the bot's own site.
+    if (!p || !sameSite(view.webContents.getURL(), p.url)) continue;
+    markUnread(id);
+  }
 });
 
 // ---------- app providers ----------
@@ -529,19 +401,24 @@ function lockDown(wc) {
 
 function publicState() {
   const p = provider();
+  const en = enabled();
+  const enIds = en.map((x) => x.id);
+  const unreadBots = unread.unreadList(en);
   return {
-    providers: enabled().map(({ id, label, type }) => ({ id, label, type })),
+    providers: en.map(({ id, label, type }) => ({ id, label, type })),
     provider: p.id,
     type: p.type,
     label: p.label,
     avatar: avatarFor(p),
     dot: { label: dotProvider().label, avatar: avatarFor(dotProvider()) },
     locked: state.locked,
+    large: state.large,
     expanded: state.expanded,
     anchor: state.anchor,
     layout: layout(),
-    unread: Object.values(state.unread).some(Boolean),
-    unreadBy: state.unread,
+    unread: unreadBots.length > 0,
+    unreadBy: unread.snapshot(enIds),
+    unreadNames: unreadBots.map((x) => x.label),
     hint: external(p) ? (state.browserError[p.id] || `${p.label} is open in its own window.`) : 'Loading…',
     messages: p.type === 'cli' ? thread(p.id).messages : [],
     busy: state.busy?.id === p.id,
@@ -554,58 +431,130 @@ function broadcast() {
   updateLook();
 }
 
-// Pet avatars (and Grok's) turn toward the cursor, so while one is on the dot we
-// feed the renderer the cursor's offset from the dot (only when it moves).
+// Sprite-sheet pets (OpenAI Dots/Codex) turn toward the cursor anywhere on screen.
+// Grok Bot only tracks cursor hover directly over the dot, so the renderer drives it
+// with native pointermove events (zero Hyprland IPC, zero idle CPU).
 let lookTimer = null;
 let lastLook = null;
+let lastLookMoveAt = 0;
+
+function stopLook() {
+  if (!lookTimer) return;
+  clearTimeout(lookTimer);
+  lookTimer = null;
+}
+
 function updateLook() {
   const av = state.pos && avatarFor(dotProvider());
-  const want = Boolean((av?.kind === 'sprite' && av.meta?.grid) || av?.kind === 'grok');
-  if (want && !lookTimer) {
-    lookTimer = setInterval(async () => {
-      const c = hypr.available ? await hypr.cursor().catch(() => null) : screen.getCursorScreenPoint();
-      if (!c || !win || win.isDestroyed()) return;
-      const look = { dx: Math.round(c.x - (state.pos.x + DOT / 2)), dy: Math.round(c.y - (state.pos.y + DOT / 2)) };
-      if (lastLook && look.dx === lastLook.dx && look.dy === lastLook.dy) return;
-      lastLook = look;
-      win.webContents.send('look', look);
-    }, 80);
-  } else if (!want && lookTimer) {
-    clearInterval(lookTimer);
-    lookTimer = null;
+  const want = !systemSuspended && !drag && Boolean(av?.kind === 'sprite' && av.meta?.grid);
+  if (!want) {
+    stopLook();
+    return;
   }
+  if (lookTimer) return;
+  const poll = async () => {
+    lookTimer = null;
+    if (systemSuspended || drag || !win || win.isDestroyed()) return;
+    const cur = state.pos && avatarFor(dotProvider());
+    if (!(cur?.kind === 'sprite' && cur.meta?.grid)) return;
+    const c = hypr.available ? await hypr.cursor().catch(() => null) : screen.getCursorScreenPoint();
+    const now = Date.now();
+    if (c && win && !win.isDestroyed()) {
+      const look = { dx: Math.round(c.x - (state.pos.x + DOT / 2)), dy: Math.round(c.y - (state.pos.y + DOT / 2)) };
+      if (!lastLook || look.dx !== lastLook.dx || look.dy !== lastLook.dy) {
+        lastLook = look;
+        lastLookMoveAt = now;
+        win.webContents.send('look', look);
+      }
+    }
+    // Adaptive backoff: crisp 100ms while cursor is moving, gentle 350ms when still.
+    const delay = now - lastLookMoveAt < 2000 ? 100 : 350;
+    lookTimer = setTimeout(poll, delay);
+    lookTimer.unref?.();
+  };
+  lookTimer = setTimeout(poll, 100);
+  lookTimer.unref?.();
+}
+
+function cancelCollapse() {
+  if (!collapseTimer) return;
+  clearTimeout(collapseTimer);
+  collapseTimer = null;
+  closing = false;
 }
 
 // fromDot: opened by clicking the dot (or the launcher), which is when the
 // default bot applies. Picking a bot explicitly never gets overridden.
-async function setExpanded(open, fromDot = false) {
-  const def = cfg.settings.defaultBot;
-  if (open && fromDot && !state.expanded && def && def !== 'last' && enabled().some((p) => p.id === def)) state.active = def;
-  if (open) state.unread[state.active] = false;
-  state.expanded = open;
-  await applyLayout();
+async function setExpanded(open, fromDot = false, { instant = false } = {}) {
   if (open) {
-    win.focus();
-    views.get(state.active)?.view.webContents.focus();
+    const wasExpanded = state.expanded && !closing;
+    cancelCollapse();
+    const def = cfg.settings.defaultBot;
+    if (fromDot && !wasExpanded && def && def !== 'last' && enabled().some((p) => p.id === def)) state.active = def;
+    unread.clear(state.active);
+    state.expanded = true;
+    pendingOpenReveal = !wasExpanded && embedded(provider());
+    await applyLayout();
+    if (win && !win.isDestroyed()) win.focus();
+    if (!revealTimer) views.get(state.active)?.view.webContents.focus();
+    return;
   }
+
+  cancelReveal();
+  if (!state.expanded) {
+    cancelCollapse();
+    return;
+  }
+
+  if (instant) {
+    cancelCollapse();
+    state.expanded = false;
+    await applyLayout();
+    return;
+  }
+
+  if (closing) return;
+  closing = true;
+  // Hide embedded & parked views right away so the glass card's collapse animation is visible.
+  for (const [, { view }] of views) if (view.getVisible()) view.setVisible(false);
+  for (const b of cfg.providers.filter(external)) browser.hide(b.id, dataDir);
+  syncViewPerformance();
+  if (win && !win.isDestroyed()) win.webContents.send('closing');
+  await new Promise((resolve) => {
+    collapseTimer = setTimeout(async () => {
+      collapseTimer = null;
+      if (!closing) { resolve(); return; }
+      closing = false;
+      state.expanded = false;
+      await applyLayout();
+      resolve();
+    }, CLOSE_ANIM_MS);
+  });
 }
 
 handle('state:get', () => publicState());
-handle('win:toggle', () => setExpanded(!state.expanded, true));
+handle('win:toggle', () => setExpanded(!state.expanded || closing, true));
 handle('win:collapse', () => setExpanded(false));
 handle('win:lock', (_e, locked) => { state.locked = Boolean(locked); persist(); broadcast(); });
+function setLarge(large) {
+  state.large = Boolean(large);
+  persist();
+  return applyLayout();
+}
+handle('win:large', (_e, large) => setLarge(large));
 handle('provider:set', async (_e, id) => {
-  const p = provider(id);
-  if (!p || p.enabled === false) return;
+  const p = cfg.providers.find((x) => x.id === id);
+  if (!isEnabled(p)) return;
   state.active = id;
   persist();
-  await setExpanded(state.expanded);
+  await setExpanded(state.expanded && !closing);
 });
 handle('app:open', async () => {
   if (provider().type !== 'app') return;
   launchApp(provider());
   await setExpanded(false);
 });
+
 // ---------- cli providers ----------
 
 function addMessage(id, msg) {
@@ -651,16 +600,20 @@ handle('chat:new', () => newThread());
 // Right-click on the dot: everything, so the bot bar can be hidden.
 handle('menu:open', () => {
   const p = provider();
+  const en = enabled();
+  const anyUnread = unread.any(en.map((x) => x.id));
   Menu.buildFromTemplate([
-    ...enabled().map((b) => ({
-      label: b.label,
+    ...en.map((b) => ({
+      label: unread.isUnread(b.id) ? `● ${b.label}` : b.label,
       type: 'radio',
       checked: b.id === state.active,
       click: async () => { state.active = b.id; persist(); await setExpanded(true); },
     })),
     { type: 'separator' },
+    ...(anyUnread ? [{ label: 'Clear unread alerts', click: () => { if (unread.clearAll()) broadcast(); } }] : []),
     ...(p.type === 'cli' ? [{ label: 'New chat', click: () => newThread() }] : []),
     ...(embedded(p) ? [{ label: 'Reload', click: () => views.get(p.id)?.view.webContents.reload() }] : []),
+    { label: 'Large window', type: 'checkbox', checked: state.large, click: (item) => setLarge(item.checked) },
     { label: 'Lock position', type: 'checkbox', checked: state.locked, click: (item) => { state.locked = item.checked; persist(); broadcast(); } },
     { label: 'Settings…', click: () => openSettings() },
     { type: 'separator' },
@@ -680,21 +633,22 @@ function applyConfig(next) {
   const prev = cfg;
   cfg = saveConfig(next);
   for (const [id, v] of views) {
-    const p = provider(id);
-    const keep = p && p.enabled !== false && embedded(p) && p.url === v.url;
+    const p = cfg.providers.find((x) => x.id === id);
+    const keep = isEnabled(p) && embedded(p) && p.url === v.url;
     if (!keep) destroyView(id);
   }
   for (const old of prev.providers.filter(external)) {
-    const p = provider(old.id);
+    const p = cfg.providers.find((x) => x.id === old.id);
     const same = inBrowser(old) ? inBrowser(p) && p.url === old.url : parkedApp(p) && String(p.command) === String(old.command);
-    if (!p || p.enabled === false || !same) browser.close(old.id);
+    if (!isEnabled(p) || !same) browser.close(old.id);
   }
   if (cfg.settings.keepLoaded) {
     for (const p of enabled()) if (embedded(p) && !views.has(p.id)) createView(p);
   }
-  for (const id of Object.keys(state.unread)) if (!provider(id)) delete state.unread[id];
+  unread.prune(enabled().map((p) => p.id));
   if (!enabled().some((p) => p.id === state.active)) state.active = enabled()[0].id;
   persist();
+  syncViewPerformance();
   applyLayout();
 }
 
@@ -703,7 +657,7 @@ function settingsPayload() {
     config: cfg,
     presets,
     avatars: Object.fromEntries(cfg.providers.map((p) => [p.id, avatarFor(p)])),
-    botAvatars: Object.fromEntries(cfg.providers.map((p) => [p.id, botAvatars.has(p.id)])),
+    botAvatars: Object.fromEntries(cfg.providers.map((p) => [p.id, avatars.has(p.id)])),
     drawnAvatars: Object.fromEntries(cfg.providers.map((p) => [p.id, drawsGrok(p)])),
     locked: state.locked,
     autostart: autostartOn(),
@@ -728,7 +682,11 @@ function openSettings() {
   settingsWin.on('page-title-updated', (e) => e.preventDefault());
   lockDown(settingsWin.webContents);
   settingsWin.loadFile(path.join(__dirname, 'renderer', 'settings.html'));
-  settingsWin.on('closed', () => { settingsWin = null; });
+  settingsWin.on('closed', () => {
+    settingsWin = null;
+    syncViewPerformance();
+  });
+  syncViewPerformance();
 }
 
 // Linux uses an XDG autostart entry; macOS and Windows have their own login items.
@@ -754,16 +712,20 @@ handle('settings:resetPosition', async () => {
 });
 handle('settings:autostart', (_e, on) => { setAutostart(Boolean(on)); return autostartOn(); });
 handle('settings:clearData', async (_e, id) => {
-  const p = provider(id);
+  const p = cfg.providers.find((x) => x.id === id);
   if (!p || p.type !== 'web') return;
-  browser.clearProfile(dataDir, id);
+  unread.clear(id);
+  avatars.clear(id);
+  await browser.clearProfile(dataDir, id);
   const ses = session.fromPartition(`persist:${id}`);
   await ses.clearStorageData();
   await ses.clearCache();
   views.get(id)?.view.webContents.reload();
+  broadcast();
+  settingsWin?.webContents.send('settings:avatars');
 });
 handle('settings:openInBrowser', (_e, id) => {
-  const url = provider(id)?.url;
+  const url = cfg.providers.find((x) => x.id === id)?.url;
   if (url && /^https?:\/\//i.test(url)) shell.openExternal(url);
 });
 handle('settings:clearThread', (_e, id) => {
@@ -786,15 +748,17 @@ listen('drag:start', async () => {
   if (state.locked || drag) return;
   // Claimed before any await, so a drag:end that lands mid-setup still ends it.
   const d = drag = { busy: false };
+  stopLook();
   const cursor = hypr.available ? hypr.cursor : async () => screen.getCursorScreenPoint();
   try {
-    if (state.expanded) await setExpanded(false);
+    if (state.expanded || closing) await setExpanded(false, false, { instant: true });
     const c0 = await cursor();
     d.dx = c0.x - state.pos.x;
     d.dy = c0.y - state.pos.y;
   } catch (e) {
     console.error(e.message);
     if (drag === d) drag = null;
+    updateLook();
     return;
   }
   if (drag !== d) return;
@@ -804,8 +768,12 @@ listen('drag:start', async () => {
     try {
       const c = await cursor();
       if (drag !== d) return;
-      state.pos = { x: Math.round(c.x - d.dx), y: Math.round(c.y - d.dy) };
-      await place(layout().win, { refreshPointer: false });
+      const nx = Math.round(c.x - d.dx);
+      const ny = Math.round(c.y - d.dy);
+      if (nx !== state.pos.x || ny !== state.pos.y) {
+        state.pos = { x: nx, y: ny };
+        await place(layout().win, { refreshPointer: false, moveOnly: true });
+      }
     } catch (e) { console.error(e.message); }
     d.busy = false;
   }, 16);
@@ -815,6 +783,7 @@ listen('drag:end', async () => {
   clearInterval(drag.timer);
   drag = null;
   persist();
+  if (hypr.available) hypr.rule('bot-bubble', bubbleRule()).catch(() => {});
   await applyLayout();
 });
 
@@ -826,7 +795,7 @@ function makeTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, '..', 'build', 'icon.png')).resize({ width: 32, height: 32 });
   tray = new Tray(icon);
   tray.setToolTip('Bot Bubble');
-  tray.on('click', () => setExpanded(!state.expanded, true));
+  tray.on('click', () => setExpanded(!state.expanded || closing, true));
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: 'Open Bot Bubble', click: () => setExpanded(true, true) },
     { label: 'Settings…', click: () => openSettings() },
@@ -835,37 +804,93 @@ function makeTray() {
   ]));
 }
 
-async function findHyprWindow() {
+// old: the address before a remap. Hyprland may hand the remapped window a new
+// address or keep the old one, so wait a moment for a change, then take either.
+async function findHyprWindow(old = null) {
   for (let i = 0; i < 50; i++) {
     const c = await hypr.findWindow(process.pid, TITLE);
-    if (c) return c.address;
+    if (c && (c.address !== old || i >= 10)) return c.address;
     await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error('bot-bubble window never appeared in hyprctl clients');
+}
+
+// Runtime rule, nothing written to the user's config. hypr.rule() puts it back after a Hyprland reload.
+const bubbleRule = () => `hl.window_rule({ name = "bot-bubble", match = { title = "^${TITLE}$" }, float = true, pin = true, tag = "+bot-bubble", `
+  + `border_size = 0, rounding = 0, no_shadow = true, no_anim = true, no_blur = true, no_initial_focus = true, `
+  + `size = "${DOT} ${DOT}", move = "${Math.round(state.pos.x)} ${Math.round(state.pos.y)}" })`;
+
+// Powering a DisplayPort monitor off unplugs it, and Hyprland moves its windows
+// away and back. Our window could come back looking fine, then vanish on the
+// next click with no way to get it back short of a restart. So when a monitor
+// comes back, do for the window what a restart does: unmap it and map a fresh
+// one, which gets the window rule (float, pin) again. The bots stay loaded.
+let remapTimer = null;
+let remapping = false;
+function remapSoon() {
+  clearTimeout(remapTimer);
+  // Hyprland is still moving workspaces back right after the event.
+  remapTimer = setTimeout(() => remap().catch((e) => console.error(`remap: ${e.message}`)), 2000);
+}
+
+async function remap() {
+  if (remapping || drag) { remapSoon(); return; }
+  // The dot's own monitor may not be back yet; its own event brings us here again.
+  const center = { x: state.pos.x + DOT / 2, y: state.pos.y + DOT / 2 };
+  if (!(await monitors()).some((b) => inside(center, b))) return;
+  remapping = true;
+  try {
+    if (state.expanded || closing) await setExpanded(false, false, { instant: true });
+    const out = await hypr.rule('bot-bubble', bubbleRule()); // a fresh window opens where the dot is now
+    if (out.trim() !== 'ok') console.error(`hyprland rule: ${out.trim()}`);
+    const old = hyprAddr;
+    win.hide();
+    win.showInactive();
+    hyprAddr = await findHyprWindow(old);
+    placed = null;
+    await applyLayout();
+  } finally {
+    remapping = false;
+  }
 }
 
 async function boot() {
   await hypr.init();
   await browser.rescue(cfg.providers.filter((p) => p.type === 'app'));
   bridge = await startBridge(dataDir, {
-    activity: (id) => { if (inBrowser(provider(id))) markUnread(id); },
+    activity: (id) => {
+      const p = cfg.providers.find((x) => x.id === id);
+      if (isEnabled(p) && inBrowser(p)) markUnread(id);
+    },
     avatar: (id, a) => {
-      if (!inBrowser(provider(id))) return;
-      const before = botAvatars.get(id);
-      saveBotAvatar(id, a.b64 ? { kind: a.kind, meta: a.meta, data: Buffer.from(a.b64, 'base64') } : { kind: a.kind === 'frame' ? 'frame' : 'img', url: a.url });
-      avatarChanged(id, before);
+      const p = cfg.providers.find((x) => x.id === id);
+      if (!isEnabled(p) || !inBrowser(p)) return;
+      const payload = a.b64
+        ? { kind: a.kind, meta: a.meta, data: Buffer.from(a.b64, 'base64') }
+        : { kind: a.kind === 'frame' ? 'frame' : 'img', url: a.url };
+      handleAvatarUpdate(id, avatars.save(id, payload));
     },
   });
-  watchGrokRoster();
-  watchGrokWork();
+  grokMonitor.start();
+
+  powerMonitor.on('suspend', () => {
+    systemSuspended = true;
+    stopLook();
+  });
+  powerMonitor.on('resume', () => {
+    systemSuspended = false;
+    // Tell loaded web bots to re-baseline after WebSocket reconnects so wake doesn't fire ghost alerts.
+    for (const [, { view }] of views) {
+      if (!view.webContents.isDestroyed()) view.webContents.send('view:resume');
+    }
+    updateLook();
+  });
+
   // A saved spot on a monitor that's gone would strand the dot off-screen.
   const center = state.pos && { x: state.pos.x + DOT / 2, y: state.pos.y + DOT / 2 };
   if (!center || !(await monitors()).some((b) => inside(center, b))) state.pos = await defaultPos();
   if (hypr.available) {
-    // Runtime rule, nothing written to the user's config. hypr.rule() puts it back after a Hyprland reload.
-    const rule = `hl.window_rule({ name = "bot-bubble", match = { title = "^${TITLE}$" }, float = true, pin = true, tag = "+bot-bubble", `
-      + `border_size = 0, rounding = 0, no_shadow = true, no_anim = true, no_blur = true, no_initial_focus = true, `
-      + `size = "${DOT} ${DOT}", move = "${state.pos.x} ${state.pos.y}" })`;
+    const rule = bubbleRule();
     const settingsRule = `hl.window_rule({ name = "bot-bubble-settings", match = { title = "^${SETTINGS_TITLE}$" }, `
       + `float = true, center = true, size = "860 600" })`;
     for (const [name, r] of [['bot-bubble', rule], ['bot-bubble-settings', settingsRule]]) {
@@ -877,8 +902,8 @@ async function boot() {
     title: TITLE,
     width: DOT,
     height: DOT,
-    x: state.pos.x,
-    y: state.pos.y,
+    x: Math.round(state.pos.x),
+    y: Math.round(state.pos.y),
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
@@ -897,7 +922,10 @@ async function boot() {
   lockDown(win.webContents);
   await win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.showInactive();
-  if (hypr.available) hyprAddr = await findHyprWindow();
+  if (hypr.available) {
+    hyprAddr = await findHyprWindow();
+    hypr.onMonitorAdded(remapSoon);
+  }
   // Web bots load up front so replies can light the badge before first open.
   if (cfg.settings.keepLoaded) for (const p of enabled()) if (embedded(p)) createView(p);
   await applyLayout();
@@ -912,7 +940,7 @@ if (!app.requestSingleInstanceLock()) {
     const open = argv.find((a) => a.startsWith('--open='))?.slice(7);
     if (argv.includes('--settings')) openSettings();
     else if (open && enabled().some((p) => p.id === open)) { state.active = open; persist(); setExpanded(true); }
-    else setExpanded(!state.expanded, true);
+    else setExpanded(!state.expanded || closing, true);
   });
   app.whenReady().then(boot).catch((e) => {
     dialog.showErrorBox('Bot Bubble', e.stack || String(e));
@@ -920,14 +948,28 @@ if (!app.requestSingleInstanceLock()) {
   });
   app.on('window-all-closed', () => app.quit());
   // Hand parked app windows back before quitting, so none is left on the hidden workspace.
-// A plain kill (pkill, logout) goes through the same path.
-process.on('SIGTERM', () => app.quit());
-let released = false;
-app.on('before-quit', (e) => {
-  if (released) return;
-  e.preventDefault();
-  released = true;
-  state.busy?.cancel();
-  browser.closeAll().finally(() => app.quit());
-});
+  // Plain kills (pkill, logout, Ctrl+C) go through the same path.
+  process.on('SIGTERM', () => app.quit());
+  process.on('SIGINT', () => app.quit());
+  let released = false;
+  app.on('before-quit', (e) => {
+    if (released) return;
+    e.preventDefault();
+    released = true;
+    stopLook();
+    cancelCollapse();
+    cancelReveal();
+    clearTimeout(remapTimer);
+    if (drag) clearInterval(drag.timer);
+    grokMonitor.stop();
+    avatars.stop();
+    state.busy?.cancel();
+    Promise.allSettled([
+      browser.closeAll(),
+      bridge?.close?.(),
+    ]).finally(() => {
+      hypr.close();
+      app.quit();
+    });
+  });
 }

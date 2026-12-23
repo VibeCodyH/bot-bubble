@@ -5,7 +5,14 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 const MARK = '__botBubbleNotify';
 
-botBubbleWatch((type, payload) => ipcRenderer.send(`web:${type}`, payload));
+const watch = botBubbleWatch((type, payload) => ipcRenderer.send(`web:${type}`, payload), {
+  hostVisibility: true,
+  wantFrames: false,
+});
+
+ipcRenderer.on('view:visible', (_e, visible) => watch.setVisible(visible));
+ipcRenderer.on('view:want-frames', (_e, want) => watch.setWantFrames(want));
+ipcRenderer.on('view:resume', () => watch.notifyResume());
 
 window.addEventListener('message', (e) => {
   if (e.source === window && e.data && e.data[MARK]) ipcRenderer.send('web:activity');
