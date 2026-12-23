@@ -226,6 +226,7 @@ const FAST = {
   navSettleMs: 80,
   wakeSettleMs: 120,
   userGraceMs: 80,
+  burstGapMs: 90,
   faceIntervalMs: 30,
 };
 
@@ -342,6 +343,82 @@ test('in-place timestamp tick inside a long message block does not fire a ghost 
     dom.notify(msg);
     await sleep(200);
     assert.equal(events.filter((e) => e.t === 'activity').length, 0);
+  } finally {
+    ctrl.destroy();
+    restore();
+  }
+});
+
+// The dividers in a real Gemini Agent chat, which rewrite themselves as time passes.
+test('time dividers between messages never fire a ghost alert', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const events = [];
+  const chat = dom.el('div', { role: 'log' });
+  dom.document.body.append(chat);
+  const dividers = ['Dec 21 at 5:23\u202fPM', 'Yesterday at 7:38\u202fAM', 'Yesterday at 12:24\u202fPM', '51 minutes ago', '20 minutes ago'].map((t) => {
+    const d = dom.el('div', {}, t);
+    chat.append(d, dom.el('p', {}, `The message under the "${t}" divider, which has been read already.`));
+    return d;
+  });
+  const [, first, second, older, newer] = dividers;
+  const show = (d, t) => { d.textContent = t; dom.notify(d); };
+
+  const ctrl = botBubbleWatch((t, p) => events.push({ t, p }), FAST);
+  try {
+    await sleep(160); // armed
+
+    // Each one ticks once a minute, at its own second.
+    for (const [a, b] of [[52, 21], [53, 22], [54, 23]]) {
+      show(older, `${a} minutes ago`);
+      await sleep(60);
+      show(newer, `${b} minutes ago`);
+      await sleep(60);
+    }
+    await sleep(200);
+    assert.equal(activity(events), 0);
+
+    // The hour passes, then midnight.
+    show(older, '1 hour ago');
+    show(newer, 'an hour ago');
+    await sleep(200);
+    show(first, 'Dec 22 at 7:38\u202fAM');
+    show(second, 'Tuesday, December 22, 2026 at 12:24\u202fPM');
+    show(older, 'Yesterday at 10:02\u202fPM');
+    show(newer, 'Yesterday at 10:33\u202fPM');
+    await sleep(260);
+    assert.equal(activity(events), 0);
+
+    chat.append(dom.el('div', {}, 'Just now'), dom.el('p', {}, 'Your 9 minutes ago question: the meeting moved to Tuesday at 3 PM.'));
+    await sleep(260);
+    assert.equal(activity(events), 1);
+  } finally {
+    ctrl.destroy();
+    restore();
+  }
+});
+
+test('small changes far apart are not a streaming reply', async () => {
+  const dom = createDom();
+  const restore = dom.install();
+  const events = [];
+  const chat = dom.el('main', {}, 'Ein Gespr\u00e4ch, das schon gelesen wurde.');
+  const older = dom.el('div', {}, 'vor 51 Minuten');
+  const newer = dom.el('div', {}, 'vor 20 Minuten');
+  chat.append(older, newer);
+  dom.document.body.append(chat);
+
+  const ctrl = botBubbleWatch((t, p) => events.push({ t, p }), FAST);
+  try {
+    await sleep(160); // armed
+    for (let i = 1; i <= 3; i++) {
+      older.textContent = `vor ${51 + i} Minuten`;
+      await sleep(130); // longer than burstGapMs
+      newer.textContent = `vor ${20 + i} Minuten`;
+      await sleep(130);
+    }
+    await sleep(150);
+    assert.equal(activity(events), 0);
   } finally {
     ctrl.destroy();
     restore();

@@ -18,6 +18,7 @@ function botBubbleWatch(report, options = {}) {
   const STREAM_GROWTH = options.streamGrowth ?? 20; // lower threshold when text visibly streamed
   const SETTLE = options.settleMs ?? 1500;        // ms of quiet before measuring
   const MAX_SETTLE = options.maxSettleMs ?? 15000; // measure anyway on a page that never goes quiet
+  const BURST_GAP = options.burstGapMs ?? 10000;  // changes further apart than this aren't one stream
   const CONFIRM = options.confirmMs ?? 4000;      // new text must stay present this long
   const MIN_WARMUP = options.minWarmupMs ?? 6000; // minimum ms after load before arming
   const WARMUP_QUIET = options.warmupQuietMs ?? 3500; // ms of DOM quiet before arming
@@ -45,6 +46,8 @@ function botBubbleWatch(report, options = {}) {
     'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'TR', 'TD', 'TH', 'DT', 'DD', 'FIGCAPTION', 'BR',
   ]);
   const TRIVIAL_RE = /^(?:\d+\s*[smhdwy](?:\s*ago)?|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?|just now|today|yesterday|online|offline|active|idle|typing\.{0,3}|thinking\.{0,3}|loading\.{0,3}|copied!?|saved!?|\d+\/\d+)$/i;
+  // One word of a written-out time: "51 minutes ago", "Yesterday at 7:38 AM", "Dec 21, 2026".
+  const TIME_WORD_RE = /^(?:\d+(?:st|nd|rd|th|[smhdwy]|am|pm)?|an?|about|few|last|at|on|in|ago|just|now|today|yesterday|tomorrow|(?:second|sec|minute|min|hour|hr|day|week|month|year)s?|am|pm|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)$/i;
   const UI_NOISE_RE = /\b(?:new version(?: is)? available|reload(?: the page)? to update|refresh(?: the page)? to update|reconnecting|connection lost|you(?:'re| are) (?:offline|back online)|network error|session expired|sign in to continue|log in to continue|please sign in|rate limit|too many requests|something went wrong|try again later|upgrade to (?:plus|pro|max|super)|enable notifications|allow notifications|cookie|accept all)\b/i;
 
   const hasHostVisibility = Boolean(options.hostVisibility);
@@ -95,6 +98,9 @@ function botBubbleWatch(report, options = {}) {
   let sawFace = false; // a page with a face never falls back to its round images
 
   const norm = (s) => s.replace(/\s+/g, ' ').trim();
+
+  // A divider or timestamp on its own rewrites itself as time passes. That's never a message.
+  const isTimeText = (c) => c.length <= 48 && c.split(/[\s,.:\u00b7]+/).every((w) => !w || TIME_WORD_RE.test(w));
 
   function isSkippedElement(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -161,7 +167,7 @@ function botBubbleWatch(report, options = {}) {
     const flush = () => {
       const c = norm(buf);
       buf = '';
-      if (c.length >= 8 && !TRIVIAL_RE.test(c)) chunks.push(c);
+      if (c.length >= 8 && !TRIVIAL_RE.test(c) && !isTimeText(c)) chunks.push(c);
     };
     function walk(node) {
       for (let child = node.firstChild; child; child = child.nextSibling) {
@@ -384,6 +390,7 @@ function botBubbleWatch(report, options = {}) {
     } else {
       const tickGap = Math.min(50, Math.max(10, Math.floor(SETTLE / 2)));
       if (now - lastBurstTickAt >= tickGap) {
+        if (now - lastBurstTickAt > BURST_GAP) burstTicks = 0;
         burstTicks++;
         lastBurstTickAt = now;
       }
